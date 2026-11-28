@@ -1,20 +1,22 @@
 name: video probe
 
-# One-off test: can a GitHub runner get a clip from the public LTX-2.3 demo
-# (Hugging Face Space Lightricks/LTX-2-3)? No secrets, none of our code, nothing posted.
+# Test: get clips for one What-if video from the public LTX-2.3 demo
+# (Hugging Face Space Lightricks/LTX-2-3), signed in with HF_TOKEN, and count how many
+# the day's free allowance gives. None of our pipeline code, nothing posted.
 
 on:
   workflow_dispatch:
     inputs:
       clips:
-        description: how many clips to ask for, one after another
-        default: "1"
+        description: most clips to ask for (the 8 shots first, then repeats to find the limit)
+        default: "8"
 
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -22,32 +24,39 @@ jobs:
       - name: ask the demo for clips
         env:
           CLIPS: ${{ inputs.clips }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
           python - <<'EOF'
-          import os, shutil, time
+          import json, os, shutil, time
           from gradio_client import Client
 
-          PROMPT = ("First-person view looking down between the boots of a black pressurized spacesuit toward the "
-                    "colossal curved limb of Jupiter. Giant swirling bands of tan, ochre and cream cloud rotate "
-                    "slowly below against the black void of space. The camera falls steadily toward the planet. "
-                    "Photorealistic, cinematic, high contrast, dramatic sunlight.")
+          STYLE = ("\n\nShot on IMAX film for a feature movie: photorealistic, clean full-frame image, one continuous "
+                   "take with strong motion from the first frame, high contrast, rich colour, dramatic natural light. "
+                   "The action sits in the upper two thirds of the vertical frame.")
+          shots = json.load(open(".github/video-probe-shots.json"))
           os.makedirs("out", exist_ok=True)
-          client = Client("Lightricks/LTX-2-3")
-          failed = 0
-          for n in range(int(os.environ.get("CLIPS") or 1)):
+          tok = os.environ.get("HF_TOKEN") or None
+          print("signed in" if tok else "NO TOKEN: anonymous allowance", flush=True)
+          client = Client("Lightricks/LTX-2-3", token=tok) if tok else Client("Lightricks/LTX-2-3")
+          made = 0
+          for n in range(int(os.environ.get("CLIPS") or 8)):
+              narration, show = shots[n % len(shots)]
+              secs = 3 if len(narration.split()) <= 8 else 4
               t = time.time()
               try:
-                  video, seed = client.predict(input_image=None, prompt=PROMPT, duration=3, enhance_prompt=False,
+                  video, seed = client.predict(input_image=None, prompt=show + STYLE, duration=secs, enhance_prompt=False,
                                                seed=10, randomize_seed=True, height=1536, width=1024,
                                                api_name="/generate_video")
                   path = video["video"] if isinstance(video, dict) else video
-                  dest = f"out/clip{n + 1}.mp4"
+                  dest = f"out/clip{n + 1:02d}_scene{n % len(shots) + 1}.mp4"
                   shutil.copy(path, dest)
-                  print(f"clip {n + 1}: ok in {time.time() - t:.0f} s, {os.path.getsize(dest) / 1e6:.2f} MB, seed {seed}", flush=True)
+                  made += 1
+                  print(f"clip {n + 1} (scene {n % len(shots) + 1}, {secs} s): ok in {time.time() - t:.0f} s", flush=True)
               except Exception as e:
-                  failed += 1
-                  print(f"clip {n + 1}: FAILED after {time.time() - t:.0f} s: {str(e)[:600]}", flush=True)
-          raise SystemExit(1 if failed else 0)
+                  print(f"clip {n + 1}: STOPPED after {time.time() - t:.0f} s: {str(e)[:400]}", flush=True)
+                  if "quota" in str(e).lower():
+                      break
+          print(f"made {made} clip(s)", flush=True)
           EOF
       - if: always()
         uses: actions/upload-artifact@v4
