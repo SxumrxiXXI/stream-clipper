@@ -10,6 +10,12 @@ on:
       clips:
         description: most clips to ask for (the 8 shots first, then repeats to find the limit)
         default: "8"
+      width:
+        description: clip width in pixels
+        default: "1024"
+      height:
+        description: clip height in pixels
+        default: "1536"
 
 jobs:
   probe:
@@ -24,6 +30,8 @@ jobs:
       - name: ask the demo for clips
         env:
           CLIPS: ${{ inputs.clips }}
+          WIDTH: ${{ inputs.width }}
+          HEIGHT: ${{ inputs.height }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
           python - <<'EOF'
@@ -38,6 +46,8 @@ jobs:
           tok = os.environ.get("HF_TOKEN") or None
           print("signed in" if tok else "NO TOKEN: anonymous allowance", flush=True)
           client = Client("Lightricks/LTX-2-3", token=tok) if tok else Client("Lightricks/LTX-2-3")
+          W, H = int(os.environ.get("WIDTH") or 1024), int(os.environ.get("HEIGHT") or 1536)
+          print(f"clips at {W}x{H}", flush=True)
           made = 0
           for n in range(int(os.environ.get("CLIPS") or 8)):
               narration, show = shots[n % len(shots)]
@@ -45,7 +55,7 @@ jobs:
               t = time.time()
               try:
                   video, seed = client.predict(input_image=None, prompt=show + STYLE, duration=secs, enhance_prompt=False,
-                                               seed=10, randomize_seed=True, height=1536, width=1024,
+                                               seed=10, randomize_seed=True, height=H, width=W,
                                                api_name="/generate_video")
                   path = video["video"] if isinstance(video, dict) else video
                   dest = f"out/clip{n + 1:02d}_scene{n % len(shots) + 1}.mp4"
