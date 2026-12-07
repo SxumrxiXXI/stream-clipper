@@ -153,10 +153,8 @@ jobs:
           git -C vendor/openshorts checkout -q "$OPENSHORTS_COMMIT"
           cp deploy/openshorts.override.yml vendor/openshorts/docker-compose.override.yml
           cd vendor/openshorts
-          # mediapipe 0.10.14 was removed from PyPI (first seen 2026-12-04), so the
-          # pinned lock no longer installs. 0.10.15 is the nearest version left.
-          sed -i 's/^mediapipe==0\.10\.14$/mediapipe==0.10.15/' requirements*.lock requirements.txt
-          grep -q "^mediapipe==0.10.15$" requirements-cpu.lock
+          # The pinned mediapipe is gone from PyPI; see the script.
+          bash "$GITHUB_WORKSPACE/deploy/patch_openshorts.sh"
           # The container runs as its own user and writes into this checkout.
           mkdir -p uploads output && chmod -R a+rwX .
           docker compose build backend > /tmp/build.log 2>&1 || { tail -40 /tmp/build.log; exit 1; }
