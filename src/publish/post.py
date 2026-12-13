@@ -421,6 +421,19 @@ def upload_args(cfg: dict, item: dict, every_platform: bool = False) -> dict:
     # Some platforms get one clip a day: the one in their slot (13 Dec 2026, at
     # Yousef's yes). YouTube's feed has sent about 5 views a Short since 20 Nov and
     # X about 1.5 a post; fewer re-uploads count in the account's favour.
+    # A paused platform gets nothing posted on or before its date, `post.py now`
+    # included. Instagram: 13 Dec 2026 to 12 Jan 2027, while its recommendations
+    # are restricted for unoriginal content (Yousef's yes). A value that is not a
+    # date keeps the platform paused: posting by mistake is the worse error.
+    day = dt.datetime.fromisoformat(item["scheduled_for"]).astimezone(ZoneInfo(cfg["timezone"])).date()
+    for plat, until in (cfg.get("paused") or {}).items():
+        try:
+            still = day <= dt.date.fromisoformat(str(until))
+        except ValueError:
+            still = True
+            print(f"warning: paused {plat}: {until!r} is not a date like 2027-01-12; keeping it paused")
+        if still and plat in platforms:
+            platforms.remove(plat)
     # `post.py now` is an explicit request and goes everywhere.
     if not every_platform:
         allowed = limited_at(cfg, dt.datetime.fromisoformat(item["scheduled_for"]))
