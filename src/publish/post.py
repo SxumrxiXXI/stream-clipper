@@ -124,6 +124,29 @@ def dress(item: dict, items: list[dict]) -> None:
         item["ig_tags"] = not (h.get("instagram_no_tags_test") and tagged % 2)
 
 
+def once_a_day(cfg: dict) -> dict[str, dt.time]:
+    """`once_a_day` from the config as {platform: slot time}; a value that is not a
+    clock time ("03:00") is reported and left out rather than stopping the run."""
+    out = {}
+    for plat, slot in (cfg.get("once_a_day") or {}).items():
+        try:
+            out[str(plat)] = dt.time.fromisoformat(str(slot))
+        except ValueError:
+            if (plat, str(slot)) not in _WARNED:
+                _WARNED.add((plat, str(slot)))
+                print(f"warning: once_a_day {plat}: {slot!r} is not a time like \"03:00\"; ignoring it")
+    return out
+
+
+_WARNED: set = set()
+
+
+def limited_at(cfg: dict, when: dt.datetime) -> frozenset:
+    """The once-a-day platforms a clip posted at `when` goes to (their slot is then)."""
+    local = when.astimezone(ZoneInfo(cfg["timezone"])).time().replace(second=0, microsecond=0)
+    return frozenset(p for p, t in once_a_day(cfg).items() if t == local)
+
+
 def plan_fresh(cfg: dict, items: list[dict], now: dt.datetime) -> tuple[list[dict], list[tuple]]:
     """Today's clips go out today.
 
@@ -161,13 +184,18 @@ def plan_fresh(cfg: dict, items: list[dict], now: dt.datetime) -> tuple[list[dic
         made = dt.datetime.fromisoformat(item["created"])
         made = made if made.tzinfo else made.replace(tzinfo=tz)
         when = free[0]
+        if item["status"] == "scheduled":
+            # Upload-Post cannot change a scheduled post's platforms, so a clip already
+            # there only moves to a slot that gets the same ones (YouTube and X only at 03:00).
+            sig = limited_at(cfg, dt.datetime.fromisoformat(item["scheduled_for"]))
+            when = next((w for w in free if limited_at(cfg, w) == sig), free[-1] + dt.timedelta(days=365))
         if when > made + dt.timedelta(days=keep_days):
             if item["status"] == "scheduled":
                 changes.append(("withdraw", item, None))
             else:
                 item["status"], item["note"] = "skipped", "more clips than slots on the day it was made"
             continue
-        free.pop(0)
+        free.remove(when)
         if item["status"] == "scheduled":
             if dt.datetime.fromisoformat(item["scheduled_for"]) != when:
                 changes.append(("move", item, when))
@@ -382,7 +410,7 @@ def youtube_title(item: dict) -> str:
     return title[:95]
 
 
-def upload_args(cfg: dict, item: dict) -> dict:
+def upload_args(cfg: dict, item: dict, every_platform: bool = False) -> dict:
     """Exactly what is handed to Upload-Post for one clip."""
     platforms = list(cfg["platforms"])
     if item.get("picture") == "real_life" and "instagram" in platforms:
@@ -393,10 +421,10 @@ def upload_args(cfg: dict, item: dict) -> dict:
     # Some platforms get one clip a day: the one in their slot (13 Dec 2026, at
     # Yousef's yes). YouTube's feed has sent about 5 views a Short since 20 Nov and
     # X about 1.5 a post; fewer re-uploads count in the account's favour.
-    local = dt.datetime.fromisoformat(item["scheduled_for"]).astimezone(ZoneInfo(cfg["timezone"]))
-    for plat, slot in (cfg.get("once_a_day") or {}).items():
-        if plat in platforms and local.time().replace(second=0, microsecond=0) != dt.time.fromisoformat(str(slot)):
-            platforms.remove(plat)
+    # `post.py now` is an explicit request and goes everywhere.
+    if not every_platform:
+        allowed = limited_at(cfg, dt.datetime.fromisoformat(item["scheduled_for"]))
+        platforms = [p for p in platforms if p not in once_a_day(cfg) or p in allowed]
     args = {
         "video_path": item["video"],
         "user": cfg["profile"],
@@ -473,9 +501,9 @@ def send(cfg: dict, items: list[dict], really: bool, verbose: bool = False) -> i
     return sum(1 for i in todo if i["status"] == "failed")
 
 
-def post_now(cfg: dict, items: list[dict], ids: list[str]) -> None:
-    """Publish these clips immediately on the platforms the config gives (a platform in
-    `once_a_day` only if its slot is now, so normally not).
+def post_now(cfg: dict, items: list[dict], ids: list[str], every_platform: bool = True) -> None:
+    """Publish these clips immediately on every platform in the config. With
+    every_platform False (live clips), a platform in `once_a_day` only if its slot is now.
 
     A clip that already has a slot in Upload-Post is withdrawn there first, so it
     cannot go out a second time when its slot comes round.
@@ -500,7 +528,7 @@ def post_now(cfg: dict, items: list[dict], ids: list[str]) -> None:
         i["scheduled_for"] = dt.datetime.now(tz).isoformat(timespec="seconds")
         i["status"] = "ready"
         save(items)
-        args = upload_args(cfg, i)
+        args = upload_args(cfg, i, every_platform)
         args.pop("scheduled_date"), args.pop("timezone")
         video = args.pop("video_path")
         print(f"POST NOW  {cid}  -> {', '.join(args['platforms'])}   {Path(video).name}")
@@ -568,7 +596,7 @@ def post_live(cfg: dict, items: list[dict], really: bool, when: dt.datetime | No
             for x in items:
                 x.pop("_held", None)
         else:
-            post_now(cfg, items, [i["id"]])
+            post_now(cfg, items, [i["id"]], every_platform=False)
         sent += 1 if i["status"] == "scheduled" else 0
         save(items)
     return sent
