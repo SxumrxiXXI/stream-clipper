@@ -390,6 +390,13 @@ def upload_args(cfg: dict, item: dict) -> dict:
         # a street seen through a phone camera is what Instagram's originality
         # matching flags first.
         platforms.remove("instagram")
+    # Some platforms get one clip a day: the one in their slot (13 Dec 2026, at
+    # Yousef's yes). YouTube's feed has sent about 5 views a Short since 20 Nov and
+    # X about 1.5 a post; fewer re-uploads count in the account's favour.
+    local = dt.datetime.fromisoformat(item["scheduled_for"]).astimezone(ZoneInfo(cfg["timezone"]))
+    for plat, slot in (cfg.get("once_a_day") or {}).items():
+        if plat in platforms and local.time().replace(second=0, microsecond=0) != dt.time.fromisoformat(str(slot)):
+            platforms.remove(plat)
     args = {
         "video_path": item["video"],
         "user": cfg["profile"],
@@ -467,7 +474,8 @@ def send(cfg: dict, items: list[dict], really: bool, verbose: bool = False) -> i
 
 
 def post_now(cfg: dict, items: list[dict], ids: list[str]) -> None:
-    """Publish these clips immediately on every platform in the config.
+    """Publish these clips immediately on the platforms the config gives (a platform in
+    `once_a_day` only if its slot is now, so normally not).
 
     A clip that already has a slot in Upload-Post is withdrawn there first, so it
     cannot go out a second time when its slot comes round.
