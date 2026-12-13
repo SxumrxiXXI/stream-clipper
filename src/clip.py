@@ -307,6 +307,12 @@ QUOTE_REACH = 30.0      # seconds from the clip within which words still belong 
 # in the burned captions of everything the page posts.
 SLURS = re.compile(r"\b(retard\w*|fag(got)?s?|nigg\w*|trann(y|ies)|kikes?|chinks?|spics?|rape[ds]?|raping|rapists?|"
                    r"kill (yo)?urself|kys)\b", re.I)
+# Sexual talk inside the cut: the captions print it, the sound carries it, and the
+# platforms' recommendation rules treat it like sexual content on screen. c0142
+# (12 Dec) went out captioned "JACKING IT"; Instagram restricted the page the next day.
+SEXUAL_TALK = re.compile(r"\b(masturbat\w*|jerk(s|ing|ed)? (it|off)|jack(s|ing|ed)? (it|off)|porn\w*|"
+                         r"(blow|hand) ?jobs?|dildos?|orgasm\w*|cum(ming|s)?|horny|boners?|titties|tits|"
+                         r"nudes|dick pics?|sex tape)\b", re.I)
 # Words that are fine in a streamer's mouth but not in large type under the
 # page's name: platforms hold swearing and sensitive subjects in on-screen text
 # against a post.
@@ -472,6 +478,62 @@ def docker_env() -> dict:
     return {**os.environ, "PATH": f"{DOCKER_BIN}:/usr/local/bin:/usr/bin:/bin:" + os.environ.get("PATH", "")}
 
 
+def opening_look(video: Path, t: float, seconds: float = 0.6) -> tuple[float | None, float | None]:
+    """(motion, brightness) of the stretch starting at t: the mean change between
+    frames at 10 a second (0-255; a still picture is about 0.1, a talking webcam
+    1-3, gameplay action 5-25) and the mean light of its first frame (0-255)."""
+    w, h = 64, 36
+    try:
+        raw = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{max(0.0, t):.2f}", "-i", str(video),
+                              "-t", f"{seconds:.2f}", "-vf", f"fps=10,scale={w}:{h},format=gray",
+                              "-f", "rawvideo", "-"], capture_output=True, timeout=60).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None, None
+    n = w * h
+    frames = [raw[i:i + n] for i in range(0, len(raw) - n + 1, n)]
+    if not frames:
+        return None, None
+    diffs = [sum(abs(a - b) for a, b in zip(f0, f1)) / n for f0, f1 in zip(frames, frames[1:])]
+    return round(sum(diffs) / len(diffs), 2) if diffs else 0.0, round(sum(frames[0]) / n, 1)
+
+
+def opening_test(job_id: str, window: Path | None, parts: list[list[float]], payoff: float,
+                 arm: str, min_len: float) -> dict:
+    """The opening experiment (13 Dec 2026). Half of TikTok viewers are gone by
+    second 3 and the steepest drop is between seconds 1 and 2. In the "move" arm,
+    a cut whose first half-second holds no speech and little motion starts at the
+    first word instead: at most 2 s later, at least a second before the payoff, and
+    never shorter than min_len. The "keep" arm is the control. Changes parts in
+    place; returns what to record in the queue."""
+    start = parts[0][0]
+    rec: dict = {"opening_test": arm}
+    if window:
+        rec["opening_motion"], rec["opening_brightness"] = opening_look(window, start)
+    words = []
+    for seg in transcript_of(job_id):
+        for w in seg.get("words") or []:
+            try:
+                words.append((float(w["start"]), float(w["end"])))
+            except (KeyError, TypeError, ValueError):
+                pass
+    if any(a < start + 0.5 and b > start for a, b in words):
+        rec["opening_gap"] = 0.0                       # someone is speaking at once
+        return rec
+    later = sorted(a for a, b in words if start <= a <= parts[0][1])
+    if not later:
+        return rec
+    gap = later[0] - start
+    rec["opening_gap"] = round(gap, 2)
+    still = rec.get("opening_motion") is not None and rec["opening_motion"] < 1.5
+    new_start = later[0] - 0.1
+    if (arm == "move" and still and 0.5 < gap <= 2.0 and new_start < payoff - 1
+            and sum(b - a for a, b in parts) - (new_start - start) >= min_len):
+        parts[0][0] = new_start
+        rec["opening_moved"] = round(new_start - start, 2)
+        log(f"opening test: nothing said and little moving for {gap:.1f} s; starting at the first word")
+    return rec
+
+
 def clip_time(t: float, parts: list[list[float]]) -> float:
     """A time in the downloaded stretch -> seconds into the finished clip (which may
     be two pieces with a gap cut out)."""
@@ -563,7 +625,8 @@ def draw_text(job_id: str, video_url: str, *, parts: list[list[float]], aspect: 
     events = []
     caps = r["captions"]
     for a, b, text in caption_chunks(job_id, parts, int(caps.get("max_chars", 16))):
-        text = text.upper() if caps.get("uppercase", True) else text
+        import judge
+        text = judge.soften(text.upper() if caps.get("uppercase", True) else text)
         events.append(f"Dialogue: 1,{ass_time(a)},{ass_time(min(b, total))},Cap,,0,0,0,,{esc(text)}")
     if not events:
         log("no speech in this cut: keeping the clip without captions")
@@ -940,6 +1003,7 @@ def main() -> None:
             aspect = int(shape[0]) / int(shape[1])
         except (ValueError, IndexError, ZeroDivisionError):
             pass
+    opening: dict = {}
     if verdict:
         # One clip, cut exactly where the judge put the moment, with the judge's text.
         clips = clips[:1]
@@ -956,6 +1020,9 @@ def main() -> None:
         tail = min(args.end - args.start, verdict["end"] + 1.5, max(verdict["end"], verdict["start"] + max_len))
         lines = spoken_lines(job_id)
         parts = fit_to_speech(verdict["start"], tail, lines or [], args.end - args.start, max_len)
+        opening = opening_test(job_id, window, parts, verdict["payoff_at"],
+                               "move" if len(queue.load()) % 2 else "keep",
+                               float(camp["clip"]["min_seconds"]) - 1)
         def turn_down(said: str, reason: str) -> None:
             """Refuse this cut, remember why, and let scan.py move on to the next candidate."""
             log(f"{said}: turned down")
@@ -981,6 +1048,8 @@ def main() -> None:
             # posted as it is. A clip made on 17 Nov had "retarded" burned into it
             # twice and was withdrawn hours before it went out.
             turn_down("a slur is spoken in this cut", "a slur is spoken in the cut")
+        if SEXUAL_TALK.search(heard):
+            turn_down("sexual talk in this cut", "sexual talk in the cut")
         if wide or abs(float(c0.get("start", 0)) - verdict["start"]) > 1 or abs(float(c0.get("end", 0)) - verdict["end"]) > 1:
             log(f"re-cutting to the judged moment: {verdict['start']:.1f}-{verdict['end']:.1f} s of the window"
                 + (", whole picture over a blurred copy" if wide else ""))
@@ -1071,6 +1140,9 @@ def main() -> None:
             **({"kind": verdict["moment_type"], "what": verdict["what_happens"],
                 "judge": {k: verdict[k] for k in ("overall", "standalone", "opening", "payoff")},
                 "names_in_text": verdict["names_in_text"], "question": verdict.get("question", ""),
+                "picture": verdict.get("picture", ""), **opening,
+                "payoff_s": round(min(clip_time(verdict["payoff_at"], parts),
+                                      sum(b - a for a, b in parts) - 0.8), 2),
                 "context": [ctx_before, ctx_after] if fmt != "classic" else []}
                if verdict else {}),
         })

@@ -227,6 +227,7 @@ def load_rules() -> dict:
              "max_tournament_clips": int(posting.get("max_tournament_clips", 99)),
              "viewer_clip_every": int(posting.get("viewer_clip_every", 3)),
              "viewer_clip_min_views": int(posting.get("viewer_clip_min_views", 300)),
+             "viewer_clip_max_views": int(posting.get("viewer_clip_max_views", 0)),
              "compare_runs": int(posting.get("compare_runs", 3)),
              "same_stream_gap": 60 * float(posting.get("same_stream_gap_minutes", 10)),
              "focus_game": featured_today(posting)[0],
@@ -394,10 +395,17 @@ def make_clips(found: list[dict], rules: dict, a) -> int:
     # moments viewers clipped (64% by clip views; study of 2026-11-16). So moments
     # viewers clipped while chat stayed calm get every third place in the pool,
     # biggest clip first, provided the clip has a real audience.
+    # But not one that has already gone round: from 26 Nov to 11 Dec the eight
+    # worst clips were all viewer-clip-only, and six of the eight whose Twitch clip
+    # had passed about 1,900 views got no Instagram reach at all (someone else had
+    # posted the moment first). viewer_clip_max_views (0 = no ceiling) is a trial
+    # from 13 Dec; see private/PLAN_2026-12-13.md.
     every = rules["viewer_clip_every"]
+    ceiling = rules.get("viewer_clip_max_views", 0)
     by_chat = [m for m in candidates if m.get("chatters")]
     by_view = sorted((m for m in candidates if not m.get("chatters")
-                      and m.get("viewer_clip_views", 0) >= rules["viewer_clip_min_views"]),
+                      and m.get("viewer_clip_views", 0) >= rules["viewer_clip_min_views"]
+                      and not (ceiling and m.get("viewer_clip_views", 0) >= ceiling)),
                      key=lambda m: -m["viewer_clip_views"])
     if every > 1:
         candidates = []

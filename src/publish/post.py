@@ -350,6 +350,12 @@ def caption(item: dict, platform: str) -> str:
     # The streamer and the game are named in plain words on every platform: that
     # is what search and the recommenders read, more than the hashtags.
     game = item.get("game") or ""
+    # Lead with who and where (13 Dec): TikTok and Instagram search read the
+    # caption's opening words first, and the feed shows only its first line.
+    short = SHORT_GAME.get(game, game)
+    lead = f"{item['streamer']} in {short}: " if short else f"{item['streamer']}: "
+    if item.get("streamer") and item["streamer"].lower() not in base[:60].lower():
+        base = lead + base[:1].upper() + base[1:] if base else lead.rstrip(": ")
     credit = f"🎥 {item['streamer']} on Twitch · {game}" if game else f"🎥 {item['streamer']} on Twitch"
     tags = " ".join(hashtags(item, platform))
     # X ranks on replies far above likes, so its post carries the judge's question.
@@ -360,11 +366,14 @@ def caption(item: dict, platform: str) -> str:
     return "\n".join(x for x in (base, ask, credit, tags) if x)
 
 
+SHORT_GAME = {"Counter-Strike": "CS2", "World of Warcraft": "WoW", "League of Legends": "LoL",
+              "Grand Theft Auto V": "GTA", "Grand Theft Auto VI": "GTA 6"}
+
+
 def youtube_title(item: dict) -> str:
     title = item["captions"]["youtube_title"].strip()
     game = item.get("game") or ""
-    short = {"Counter-Strike": "CS2", "World of Warcraft": "WoW", "League of Legends": "LoL",
-             "Grand Theft Auto V": "GTA", "Grand Theft Auto VI": "GTA 6"}.get(game, game)
+    short = SHORT_GAME.get(game, game)
     # People search Shorts by game: make sure the title names it.
     named = any(w.lower() in title.lower() for w in (game, short) if w)
     if game and not named and len(title) + len(short) + 3 <= 95:
@@ -374,10 +383,16 @@ def youtube_title(item: dict) -> str:
 
 def upload_args(cfg: dict, item: dict) -> dict:
     """Exactly what is handed to Upload-Post for one clip."""
+    platforms = list(cfg["platforms"])
+    if item.get("picture") == "real_life" and "instagram" in platforms:
+        # Five of six IRL clips got no Instagram reach at all (13 Dec review):
+        # a street seen through a phone camera is what Instagram's originality
+        # matching flags first.
+        platforms.remove("instagram")
     args = {
         "video_path": item["video"],
         "user": cfg["profile"],
-        "platforms": list(cfg["platforms"]),
+        "platforms": platforms,
         "title": caption(item, "tiktok"),
         "tiktok_title": caption(item, "tiktok"),
         "instagram_title": caption(item, "instagram"),
@@ -393,7 +408,13 @@ def upload_args(cfg: dict, item: dict) -> dict:
                             .astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "timezone": cfg["timezone"],
     }
-    if "facebook" in cfg["platforms"]:
+    if item.get("payoff_s"):
+        # The cover is the moment itself, a third of a second into the payoff, not
+        # whatever the first frame happens to be (13 Dec; no reach data either way).
+        cover_ms = str(int(round((float(item["payoff_s"]) + 0.3) * 1000)))
+        args["cover_timestamp"] = cover_ms          # TikTok
+        args["thumb_offset"] = cover_ms             # Instagram
+    if "facebook" in platforms:
         args["facebook_page_id"] = cfg.get("facebook_page_id", "")
         args["facebook_media_type"] = "REELS"
     if cfg.get("tiktok_mode") == "draft":
@@ -764,6 +785,12 @@ def report(items: list[dict]) -> None:
     table("found by", lambda i: i.get("found_by") or "not recorded")
     table("the day's pick", lambda i: {1: "1st", 2: "2nd", 3: "3rd"}.get(i.get("pick"), "not recorded"))
     table("format", lambda i: i.get("format") or "classic")
+    # The opening test (13 Dec): only clips where a move was possible tell anything.
+    table("opening test (silent, still start)",
+          lambda i: (f"{i['opening_test']}{' (moved)' if i.get('opening_moved') else ''}"
+                     if i.get("opening_test") and (i.get("opening_gap") or 0) > 0.5
+                     and i.get("opening_motion") is not None and i["opening_motion"] < 1.5
+                     else "no silent start / before 13 Dec"))
 
     def age(i: dict) -> str:
         """How old the moment was when the clip went out."""

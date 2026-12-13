@@ -41,6 +41,30 @@ KEEP_OVERALL, KEEP_STANDALONE = 6, 5
 DANGLING = {"a", "an", "the", "of", "on", "in", "to", "with", "and", "or", "for", "at", "by", "from",
             "against", "his", "her", "their", "is", "as", "but", "that", "this"}
 
+# Sexual acts the judge's own words give away even when its yes/no said no. On
+# 12 Dec it described "a monkey in the game that appears to be masturbating",
+# answered sexual_content false, and the clip went out to all five pages with
+# "JACKING IT" burned in (c0142). Matched on what the judge wrote, not on chat.
+SEXUAL_WORDS = re.compile(
+    r"\b(masturbat\w*|jerk(s|ing|ed)? (it|off)|jack(s|ing|ed)? (it|off)|humping|humped|porn\w*|orgasm\w*|"
+    r"erections?|boners?|genitals?|genitalia|penis\w*|vagina\w*|naked|nude|topless|strip ?clubs?|strippers?|"
+    r"lap ?dances?|sex (scene|act|toy)s?|sexual (act|gesture|animation|position)s?|having sex|"
+    r"pelvic thrust\w*|twerk\w*)\b", re.I)
+
+# Swear words are kept in the sound but softened in print (F*CK, SH*T): large
+# on-screen swearing is held against a post, and the page has been restricted.
+_SOFT = {"fuck": "f*ck", "shit": "sh*t", "bitch": "b*tch", "cunt": "c*nt", "pussy": "p*ssy",
+         "cock": "c*ck", "dick": "d*ck"}
+SWEARS = re.compile(r"fuck|shit|bitch|cunt|pussy|\bcock(?=s?\b)|\bdick(?=s?\b|head)", re.I)
+
+
+def soften(text: str) -> str:
+    """Swear words with a vowel starred, in the case they were written in."""
+    def one(m: re.Match) -> str:
+        word, soft = m.group(0), _SOFT[m.group(0).lower()]
+        return soft.upper() if word.isupper() else soft.capitalize() if word[0].isupper() else soft
+    return SWEARS.sub(one, text)
+
 
 class Verdict(BaseModel):
     what_happens: str
@@ -51,6 +75,7 @@ class Verdict(BaseModel):
     needs_earlier_context: bool
     watching_a_video: bool      # the stream is showing someone else's video or clip, and that is the moment
     sexual_content: bool        # nudity, a strip club, a lap dance, a sex scene: in a game as much as in real life
+    readable_on_phone: bool     # the event can be seen at a third of an upright phone screen
     reaction_in_clip: bool      # the streamer, casters or crowd audibly or visibly react
     has_clear_moment: bool
     start: str                  # "MM:SS" in the video; the model is steadier with clock times
@@ -100,9 +125,19 @@ Watch and listen to the whole video, then decide.
      content)? Gameplay, the streamer's own camera and a tournament broadcast are not this.
    - sexual_content: is there nudity or sexual content on screen at ANY point of this video:
      a strip club, strippers, a lap dance, a sex scene, sexual acts, exposed breasts,
-     buttocks or genitals, a sexualised close-up of a body? It counts the same in a video
-     game as in real life: the platforms remove it whatever the game's age rating. Game
-     violence, swearing and ordinary clothed characters are not this.
+     buttocks or genitals, a sexualised close-up of a body? Sexual acts or movements by ANY
+     character, NPC or animal count too: masturbating, humping, thrusting, simulated sex, a
+     sexual gesture or animation, a sex toy. If the funniest way to describe the moment needs
+     a sexual word, answer true. It counts the same in a video game as in real life: the
+     platforms remove it whatever the game's age rating. Game violence, swearing and
+     ordinary clothed characters are not this.
+   - readable_on_phone: the clip is posted as the whole landscape picture across a phone
+     held upright, so the picture is only about a third of the screen tall. At that size,
+     can a viewer SEE what happens? Answer false when the event is tiny on screen (a kill
+     feed, a minimap, small text, a far-away character), when the scene is too dark to make
+     out, when the game sits in a small window inside the stream layout, or when the moment
+     only makes sense by reading small text. A face reacting in a webcam, or a big, clear
+     action in the game, is readable.
    - reaction_in_clip: can you hear or see the streamer, casters or a crowd react?
 
 1. has_clear_moment: true only if ONE specific thing happens that chat is reacting to and that
@@ -140,6 +175,7 @@ Watch and listen to the whole video, then decide.
      impossible?", "The most ___ ever?", a flat description with no tension such as
      "Streamer talks to his teammate", or anything that reveals the ending.
    - caption: at most 100 characters, casual, no hashtags, no emojis.
+   - hook, caption and youtube_title never contain sexual words or slang.
    - youtube_title: at most 70 characters, names the game.
    - Name a person only if their name is clearly visible on screen or clearly spoken; otherwise
      say "he", "she", "they" or the streamer's name given above. List every name you used in
@@ -341,6 +377,8 @@ def judge(video: Path, duration: float, *, burst: float, chat: list[tuple[float,
             words.pop()
     v["hook"] = " ".join(words).strip()
     v["question"] = str(v.get("question") or "").strip()[:110]
+    for field in ("hook", "caption", "youtube_title", "question"):
+        v[field] = soften(str(v.get(field) or ""))
     # A game stream that has gone outside is not that game, whatever its listing says.
     v["game_label_ok"] = bool(v.get("game_label_ok", True)) and v.get("picture") != "real_life"
     if not v["game_label_ok"] and game:
@@ -350,10 +388,15 @@ def judge(video: Path, duration: float, *, burst: float, chat: list[tuple[float,
         v["youtube_title"] = v["youtube_title"] or str(v.get("hook") or "")
     # The yes/no facts gate the clip; the scores only rank what passes.
     reasons = []
-    if v.get("sexual_content"):
+    said = " ".join(str(v.get(k) or "") for k in ("what_happens", "hook", "caption", "youtube_title"))
+    if v.get("sexual_content") or SEXUAL_WORDS.search(said):
         # The first GTA VI rehearsal on launch day picked a strip-club scene with
         # a nude dancer. One such post can cost a new account everything.
         reasons.append("nudity or sexual content on screen")
+    if v.get("readable_on_phone") is False:
+        # The picture fills about a third of the screen in our layout; a moment that
+        # needs a kill feed or a dark corner read at that size is lost on a phone.
+        reasons.append("too small or dark to see on a phone")
     if v.get("watching_a_video"):
         # A clip of someone watching a clip is other people's footage twice over,
         # and mostly shows a browser window.
