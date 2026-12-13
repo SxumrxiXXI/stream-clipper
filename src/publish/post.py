@@ -147,6 +147,23 @@ def limited_at(cfg: dict, when: dt.datetime) -> frozenset:
     return frozenset(p for p, t in once_a_day(cfg).items() if t == local)
 
 
+def paused_at(cfg: dict, when: dt.datetime) -> frozenset:
+    """The platforms paused on `when`'s date (`paused` in the config). A value that
+    is not a date keeps its platform paused: posting by mistake is the worse error."""
+    day = when.astimezone(ZoneInfo(cfg["timezone"])).date()
+    out = set()
+    for plat, until in (cfg.get("paused") or {}).items():
+        try:
+            if day <= dt.date.fromisoformat(str(until)):
+                out.add(str(plat))
+        except ValueError:
+            if (plat, str(until)) not in _WARNED:
+                _WARNED.add((plat, str(until)))
+                print(f"warning: paused {plat}: {until!r} is not a date like 2027-01-12; keeping it paused")
+            out.add(str(plat))
+    return frozenset(out)
+
+
 def plan_fresh(cfg: dict, items: list[dict], now: dt.datetime) -> tuple[list[dict], list[tuple]]:
     """Today's clips go out today.
 
@@ -187,8 +204,12 @@ def plan_fresh(cfg: dict, items: list[dict], now: dt.datetime) -> tuple[list[dic
         if item["status"] == "scheduled":
             # Upload-Post cannot change a scheduled post's platforms, so a clip already
             # there only moves to a slot that gets the same ones (YouTube and X only at 03:00).
-            sig = limited_at(cfg, dt.datetime.fromisoformat(item["scheduled_for"]))
-            when = next((w for w in free if limited_at(cfg, w) == sig), free[-1] + dt.timedelta(days=365))
+            # The same goes for a paused platform: a clip sent with Instagram must not move
+            # into Instagram's pause.
+            at = dt.datetime.fromisoformat(item["scheduled_for"])
+            sig = (limited_at(cfg, at), paused_at(cfg, at))
+            when = next((w for w in free if (limited_at(cfg, w), paused_at(cfg, w)) == sig),
+                        free[-1] + dt.timedelta(days=365))
         if when > made + dt.timedelta(days=keep_days):
             if item["status"] == "scheduled":
                 changes.append(("withdraw", item, None))
@@ -425,15 +446,8 @@ def upload_args(cfg: dict, item: dict, every_platform: bool = False) -> dict:
     # included. Instagram: 13 Dec 2026 to 12 Jan 2027, while its recommendations
     # are restricted for unoriginal content (Yousef's yes). A value that is not a
     # date keeps the platform paused: posting by mistake is the worse error.
-    day = dt.datetime.fromisoformat(item["scheduled_for"]).astimezone(ZoneInfo(cfg["timezone"])).date()
-    for plat, until in (cfg.get("paused") or {}).items():
-        try:
-            still = day <= dt.date.fromisoformat(str(until))
-        except ValueError:
-            still = True
-            print(f"warning: paused {plat}: {until!r} is not a date like 2027-01-12; keeping it paused")
-        if still and plat in platforms:
-            platforms.remove(plat)
+    paused = paused_at(cfg, dt.datetime.fromisoformat(item["scheduled_for"]))
+    platforms = [p for p in platforms if p not in paused]
     # `post.py now` is an explicit request and goes everywhere.
     if not every_platform:
         allowed = limited_at(cfg, dt.datetime.fromisoformat(item["scheduled_for"]))
@@ -596,7 +610,7 @@ def post_live(cfg: dict, items: list[dict], really: bool, when: dt.datetime | No
         dress(i, items)
         if not really:
             print(f"would post {'at ' + format(at, '%H:%M') if at else 'now'}  {i['id']}  {i.get('streamer', '')}"
-                  f"  -> {', '.join(cfg['platforms'])}")
+                  f"  -> {', '.join(upload_args(cfg, dict(i, scheduled_for=(at or dt.datetime.now(dt.timezone.utc)).isoformat()))['platforms'])}")
             i["status"], i["note"] = "skipped", "trial: would have been posted live"
             save(items)
             sent += 1
