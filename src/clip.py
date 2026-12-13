@@ -605,11 +605,13 @@ def draw_text(job_id: str, video_url: str, *, parts: list[list[float]], aspect: 
     return f"/videos/{job_id}/{urllib.parse.quote(out_name)}"
 
 
-def reframe(job_id: str, index: int, parts: list[list[float]], key: str, wide: bool) -> tuple[str, list[list[float]]]:
+def reframe(job_id: str, index: int, parts: list[list[float]], key: str, wide: bool,
+            snap: bool = True) -> tuple[str, list[list[float]]]:
     """Cut clip `index` to `parts` (window seconds) and, for the landscape layout,
     have OpenShorts show the whole frame over a blurred copy of itself. Returns
-    the new video URL and the pieces as OpenShorts snapped them to word edges."""
-    body = {"job_id": job_id, "clip_index": index, "snap_to_words": True, "reapply_captions": False,
+    the new video URL and the pieces as OpenShorts snapped them to word edges
+    (with `snap` False, cut exactly at `parts`)."""
+    body = {"job_id": job_id, "clip_index": index, "snap_to_words": snap, "reapply_captions": False,
             "segments": [{"start": a, "end": b} for a, b in parts]}
     if wide:
         body["framing"] = "full"
@@ -944,9 +946,11 @@ def main() -> None:
         c0 = clips[0]
         # A little air after the judged end; both ends are later snapped to word
         # boundaries so the clip never stops in the middle of a word.
-        # At most judge.MAX_SECONDS (18 s) in all; the template may only lower it. When
-        # the judged cut is already that long the air after it is given up, never the
-        # judged end itself, which holds the payoff and the reaction.
+        # At most judge.MAX_SECONDS (18 s) in all: the judge's own cut is held to it, and
+        # what is added here (air after the end, a line allowed to finish, a second piece
+        # after a silence) has to fit inside max_len. When the judged cut is already that
+        # long the air is given up, never the judged end, which holds the payoff and the
+        # reaction.
         import judge
         max_len = min(float(camp["clip"]["max_seconds"]), float(judge.MAX_SECONDS))
         tail = min(args.end - args.start, verdict["end"] + 1.5, max(verdict["end"], verdict["start"] + max_len))
@@ -986,6 +990,13 @@ def main() -> None:
             elif parts[0][1] > tail + 0.2:
                 log(f"letting the sentence finish: the cut now ends at {parts[0][1]:.1f} s")
             framed[0], snapped = reframe(job_id, 0, parts, key, wide)
+            asked, got = sum(b - a for a, b in parts), sum(b - a for a, b in snapped)
+            if got > max_len + 1 and got > asked + 1:
+                # Snapping to word edges moves each end by up to about 2 s, so a cut at
+                # the limit can come back 21 s long. Then it is cut where it was asked
+                # for: the judge's start and a line's end or the air after the judged end.
+                log(f"snapping to word edges made it {got:.1f} s; cutting at {asked:.1f} s without snapping")
+                framed[0], snapped = reframe(job_id, 0, parts, key, wide, snap=False)
             if wide:
                 parts = snapped                # captions are timed against the cut as it really is
             verdict["end"] = verdict["start"] + sum(b - a for a, b in parts)   # so the length is right
