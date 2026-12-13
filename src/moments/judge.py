@@ -46,7 +46,7 @@ DANGLING = {"a", "an", "the", "of", "on", "in", "to", "with", "and", "or", "for"
 # answered sexual_content false, and the clip went out to all five pages with
 # "JACKING IT" burned in (c0142). Matched on what the judge wrote, not on chat.
 SEXUAL_WORDS = re.compile(
-    r"\b(masturbat\w*|jerk(s|ing|ed)? (it|off)|jack(s|ing|ed)? (it|off)|humping|humped|porn\w*|orgasm\w*|"
+    r"\b(masturbat\w*|jerk(s|ing|ed)? off|jerking it|jack(s|ing|ed)? off|humping|humped|porn\w*|orgasm\w*|"
     r"erections?|boners?|genitals?|genitalia|penis\w*|vagina\w*|naked|nude|topless|strip ?clubs?|strippers?|"
     r"lap ?dances?|sex (scene|act|toy)s?|sexual (act|gesture|animation|position)s?|having sex|"
     r"pelvic thrust\w*|twerk\w*)\b", re.I)

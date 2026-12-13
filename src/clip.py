@@ -310,8 +310,8 @@ SLURS = re.compile(r"\b(retard\w*|fag(got)?s?|nigg\w*|trann(y|ies)|kikes?|chinks
 # Sexual talk inside the cut: the captions print it, the sound carries it, and the
 # platforms' recommendation rules treat it like sexual content on screen. c0142
 # (12 Dec) went out captioned "JACKING IT"; Instagram restricted the page the next day.
-SEXUAL_TALK = re.compile(r"\b(masturbat\w*|jerk(s|ing|ed)? (it|off)|jack(s|ing|ed)? (it|off)|porn\w*|"
-                         r"(blow|hand) ?jobs?|dildos?|orgasm\w*|cum(ming|s)?|horny|boners?|titties|tits|"
+SEXUAL_TALK = re.compile(r"\b(masturbat\w*|jerk(s|ing|ed)? off|jerking it|jack(s|ing|ed)? off|porn\w*|"
+                         r"(blow|hand) ?jobs?|dildos?|orgasm\w*|cumming|horny|boners?|titties|tits|"
                          r"nudes|dick pics?|sex tape)\b", re.I)
 # Words that are fine in a streamer's mouth but not in large type under the
 # page's name: platforms hold swearing and sensitive subjects in on-screen text
@@ -497,18 +497,9 @@ def opening_look(video: Path, t: float, seconds: float = 0.6) -> tuple[float | N
     return round(sum(diffs) / len(diffs), 2) if diffs else 0.0, round(sum(frames[0]) / n, 1)
 
 
-def opening_test(job_id: str, window: Path | None, parts: list[list[float]], payoff: float,
-                 arm: str, min_len: float) -> dict:
-    """The opening experiment (13 Dec 2026). Half of TikTok viewers are gone by
-    second 3 and the steepest drop is between seconds 1 and 2. In the "move" arm,
-    a cut whose first half-second holds no speech and little motion starts at the
-    first word instead: at most 2 s later, at least a second before the payoff, and
-    never shorter than min_len. The "keep" arm is the control. Changes parts in
-    place; returns what to record in the queue."""
-    start = parts[0][0]
-    rec: dict = {"opening_test": arm}
-    if window:
-        rec["opening_motion"], rec["opening_brightness"] = opening_look(window, start)
+def silent_lead(job_id: str, start: float, until: float) -> float | None:
+    """Seconds from start to the first word spoken after it (0.0 if a word is being
+    spoken at start); None if no word comes before `until`."""
     words = []
     for seg in transcript_of(job_id):
         for w in seg.get("words") or []:
@@ -516,17 +507,33 @@ def opening_test(job_id: str, window: Path | None, parts: list[list[float]], pay
                 words.append((float(w["start"]), float(w["end"])))
             except (KeyError, TypeError, ValueError):
                 pass
-    if any(a < start + 0.5 and b > start for a, b in words):
-        rec["opening_gap"] = 0.0                       # someone is speaking at once
+    if any(a <= start < b for a, b in words):
+        return 0.0
+    later = sorted(a for a, b in words if start <= a <= until)
+    return later[0] - start if later else None
+
+
+def opening_test(job_id: str, window: Path | None, parts: list[list[float]], payoff: float,
+                 arm: str, min_len: float) -> dict:
+    """The opening experiment (13 Dec 2026). Half of TikTok viewers are gone by
+    second 3 and the steepest drop is between seconds 1 and 2. In the "move" arm,
+    a cut whose first half-second holds no speech and little motion starts at the
+    first word instead: at most 3 s later, at least a second before the payoff, and
+    never shorter than min_len. The "keep" arm is the control. Changes parts in
+    place; returns what to record in the queue."""
+    start = parts[0][0]
+    rec: dict = {"opening_test": arm}
+    if window:
+        rec["opening_motion"], rec["opening_brightness"] = opening_look(window, start)
+    gap = silent_lead(job_id, start, parts[0][1])
+    if gap is None:
         return rec
-    later = sorted(a for a, b in words if start <= a <= parts[0][1])
-    if not later:
-        return rec
-    gap = later[0] - start
     rec["opening_gap"] = round(gap, 2)
+    if gap <= 0.5:
+        return rec                                     # someone speaks at once
     still = rec.get("opening_motion") is not None and rec["opening_motion"] < 1.5
-    new_start = later[0] - 0.1
-    if (arm == "move" and still and 0.5 < gap <= 2.0 and new_start < payoff - 1
+    new_start = start + gap - 0.1
+    if (arm == "move" and still and gap <= 3.0 and new_start < payoff - 1
             and sum(b - a for a, b in parts) - (new_start - start) >= min_len):
         parts[0][0] = new_start
         rec["opening_moved"] = round(new_start - start, 2)
@@ -1021,7 +1028,7 @@ def main() -> None:
         lines = spoken_lines(job_id)
         parts = fit_to_speech(verdict["start"], tail, lines or [], args.end - args.start, max_len)
         opening = opening_test(job_id, window, parts, verdict["payoff_at"],
-                               "move" if len(queue.load()) % 2 else "keep",
+                               "move" if sum(1 for i in queue.load() if i.get("opening_test")) % 2 else "keep",
                                float(camp["clip"]["min_seconds"]) - 1)
         def turn_down(said: str, reason: str) -> None:
             """Refuse this cut, remember why, and let scan.py move on to the next candidate."""
@@ -1068,6 +1075,11 @@ def main() -> None:
                 framed[0], snapped = reframe(job_id, 0, parts, key, wide, snap=False)
             if wide:
                 parts = snapped                # captions are timed against the cut as it really is
+            # OpenShorts' snapping also trims a short silent start (it moves the start to
+            # the nearest word within 1.5 s), in both arms, so the silence each clip
+            # really opens with is recorded too.
+            lead = silent_lead(job_id, parts[0][0], parts[0][1])
+            opening["opening_silence"] = round(lead, 2) if lead is not None else None
             verdict["end"] = verdict["start"] + sum(b - a for a, b in parts)   # so the length is right
         c0.update({"start": verdict["start"], "end": verdict["end"], "viral_hook_text": verdict["hook"],
                    "video_description_for_tiktok": verdict["caption"],

@@ -354,7 +354,8 @@ def caption(item: dict, platform: str) -> str:
     # caption's opening words first, and the feed shows only its first line.
     short = SHORT_GAME.get(game, game)
     lead = f"{item['streamer']} in {short}: " if short else f"{item['streamer']}: "
-    if item.get("streamer") and item["streamer"].lower() not in base[:60].lower():
+    # Not on X: its 270 characters go to the question and the credit, which names both.
+    if platform != "x" and item.get("streamer") and item["streamer"].lower() not in base[:60].lower():
         base = lead + base[:1].upper() + base[1:] if base else lead.rstrip(": ")
     credit = f"🎥 {item['streamer']} on Twitch · {game}" if game else f"🎥 {item['streamer']} on Twitch"
     tags = " ".join(hashtags(item, platform))
@@ -791,6 +792,10 @@ def report(items: list[dict]) -> None:
                      if i.get("opening_test") and (i.get("opening_gap") or 0) > 0.5
                      and i.get("opening_motion") is not None and i["opening_motion"] < 1.5
                      else "no silent start / before 13 Dec"))
+    table("silence before the first word",
+          lambda i: ("not recorded" if i.get("opening_silence") is None else
+                     "under 0.5 s" if i["opening_silence"] < 0.5 else
+                     "0.5-1.5 s" if i["opening_silence"] < 1.5 else "1.5 s or more"))
 
     def age(i: dict) -> str:
         """How old the moment was when the clip went out."""
