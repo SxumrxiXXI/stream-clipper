@@ -30,7 +30,10 @@ from pydantic import BaseModel
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 MODEL = "gemini-3.1-flash-lite"     # the model OpenShorts uses; override with JUDGE_MODEL in .env
-MIN_SECONDS, MAX_SECONDS = 10, 30
+# Clip length. Views to 13 Dec 2026: clips of 12-16 s had a median of about 1,040
+# views, 20-25 s about 500, and TikTok viewers left after about 6 s on average.
+# So a cut is at most 18 s (it was 30); clip.py holds the finished clip to it too.
+MIN_SECONDS, MAX_SECONDS = 10, 18
 # A clip is made only if the judge finds a moment and rates it at least this.
 KEEP_OVERALL, KEEP_STANDALONE = 6, 5
 
@@ -110,7 +113,7 @@ Watch and listen to the whole video, then decide.
    with knowledge of what happened earlier. Be strict. Most stretches are not clips.
 
 2. start and end, as MM:SS in THIS video, for the best single clip between {min_s} and {max_s}
-   seconds long. Aim for 11 to 20 seconds when the moment fits in that; go up to {max_s}
+   seconds long. Aim for 11 to 16 seconds when the moment fits in that; go up to {max_s}
    only when the setup or the reaction truly needs it. The clip must contain the thing chat reacted to, which happened shortly
    before {burst}:
    - Start where the setup begins, at the start of a sentence or action, never mid-word.
@@ -566,7 +569,7 @@ class Order(BaseModel):
 
 COMPARE_PROMPT = """You choose what a short-form clips page posts today. Below are {n} videos from live streams,
 labelled V1 to V{n} in the order they are given. Each is about 90 seconds around one moment; the page
-would cut the best 10 to 30 seconds from it.
+would cut the best 10 to 18 seconds from it.
 
 Compare them with each other and rank all {n} from best to worst for strangers scrolling a feed:
 which would make someone stop, understand it with no context, get a clear payoff, and send it to a friend.

@@ -944,10 +944,14 @@ def main() -> None:
         c0 = clips[0]
         # A little air after the judged end; both ends are later snapped to word
         # boundaries so the clip never stops in the middle of a word.
-        tail = min(args.end - args.start, verdict["end"] + 1.5)
+        # At most judge.MAX_SECONDS (18 s) in all; the template may only lower it. When
+        # the judged cut is already that long the air after it is given up, never the
+        # judged end itself, which holds the payoff and the reaction.
+        import judge
+        max_len = min(float(camp["clip"]["max_seconds"]), float(judge.MAX_SECONDS))
+        tail = min(args.end - args.start, verdict["end"] + 1.5, max(verdict["end"], verdict["start"] + max_len))
         lines = spoken_lines(job_id)
-        parts = fit_to_speech(verdict["start"], tail, lines or [], args.end - args.start,
-                              float(camp["clip"]["max_seconds"]))
+        parts = fit_to_speech(verdict["start"], tail, lines or [], args.end - args.start, max_len)
         def turn_down(said: str, reason: str) -> None:
             """Refuse this cut, remember why, and let scan.py move on to the next candidate."""
             log(f"{said}: turned down")
