@@ -8,6 +8,7 @@ cd "${0:A:h}/.."
 login=$(gh api user --jq .login)
 [ -d private/.git ] || gh repo clone "$login/stream-clipper-private" private -- -q
 cp CLAUDE.md private/CLAUDE.md          # the project brief is backed up with the records
+cp AGENTS.md private/AGENTS.md          # and the short map for other AIs
 # The runs on GitHub may have changed the queue and the logs since the last look:
 # merge them the way deploy/save_state.sh does (clip by clip, logs joined).
 git -C private config merge.queue.name "posting queue, merged clip by clip"

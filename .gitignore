@@ -20,6 +20,7 @@ tools/
 # Private to the owner: the project brief, personal settings and records.
 # These live outside this public repository.
 CLAUDE.md
+AGENTS.md
 config/
 /config
 /data
