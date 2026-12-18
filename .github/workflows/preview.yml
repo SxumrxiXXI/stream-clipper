@@ -1,0 +1,67 @@
+# CI for private animation programs. The video is a build sample, never a social post.
+name: Animation preview check
+on:
+  push:
+    branches: [codex/animation-preview]
+    paths:
+      - .github/workflows/preview.yml
+      - deploy/preview_build.py
+      - tests/test_preview_build.py
+  schedule:
+    - cron: '17 2,5 * * *'
+      timezone: Africa/Cairo
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        type: boolean
+        default: true
+        description: Validate without saving a private preview
+
+permissions:
+  contents: read
+
+concurrency:
+  group: private-preview-build
+  cancel-in-progress: false
+
+jobs:
+  test:
+    if: github.event_name == 'push' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    env:
+      DRY_RUN: ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false)) && 'false' || 'true' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Queue and output checks
+        run: python3 -B -m unittest discover -s tests -p test_preview_build.py
+      - name: Only the private preview sources
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository }}-private
+          ref: main
+          path: state
+          ssh-key: ${{ secrets.STATE_DEPLOY_KEY }}
+          sparse-checkout: /animation/
+          sparse-checkout-cone-mode: false
+      - name: Is there an approved, untested revision?
+        id: pending
+        run: |
+          pending=$(python3 -B deploy/preview_build.py --check-pending)
+          echo "pending=$pending" >> "$GITHUB_OUTPUT"
+          echo "Dry run $DRY_RUN. New revision $pending."
+      - name: Tools for the isolated integration test
+        if: steps.pending.outputs.pending == 'yes'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends python3-numpy python3-pil ffmpeg fonts-dejavu-core fonts-liberation2 >/dev/null
+      - name: Render offline, decode the entire movie and check the result
+        if: steps.pending.outputs.pending == 'yes'
+        run: |
+          if [ "$DRY_RUN" = "true" ]; then
+            python3 -B deploy/preview_build.py --dry-run
+          else
+            python3 -B deploy/preview_build.py
+          fi
