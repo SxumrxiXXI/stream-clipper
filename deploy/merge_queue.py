@@ -11,13 +11,55 @@ driver (see deploy/save_state.sh) that merges the list by clip id instead:
 For a clip both sides changed, each field is taken from the side that changed
 it. Where both changed the same field, the side whose clip is further along
 wins (posted > skipped > failed > scheduled > ready), and "theirs" on a tie.
+For the same request, preserve each confirmed destination and its snapshots.
 Exit 0 always means a clean merge; anything unreadable exits 1 so git reports
 a conflict instead of guessing.
 """
 import json
 import sys
+from pathlib import Path
+
+# The merge driver runs inside the private checkout, alongside no source code.
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from src.publish.delivery import merge_evidence
 
 RANK = {"posted": 5, "skipped": 4, "failed": 3, "scheduled": 2, "ready": 1}
+
+
+def _prefer_sample(a: dict, b: dict, latest: bool) -> bool:
+    """Provider timestamps are normalized UTC. Windows retain the earliest observation."""
+    for key in ("as_of", "age_hours"):
+        av, bv = a.get(key), b.get(key)
+        if av is None and bv is None:
+            continue
+        if av is None or bv is None:
+            return av is not None
+        if av != bv:
+            return av > bv if latest else av < bv
+    return True
+
+
+def _merge_analytics(item: dict, first: dict, other: dict) -> None:
+    a, b = first.get("insights") or {}, other.get("insights") or {}
+    if not a and not b:
+        return
+    combined = {}
+    for p in dict.fromkeys([*a, *b]):
+        samples = dict(b.get(p, {}))
+        source = other
+        for label, reading in a.get(p, {}).items():
+            if label not in samples or _prefer_sample(reading, samples[label], label == "latest"):
+                samples[label] = reading
+                if label == "latest":
+                    source = first
+        combined[p] = samples
+        # Keep the denormalized fields aligned with the chosen latest reading.
+        if "latest" in samples:
+            for field in ("views", "metrics"):
+                if p in source.get(field, {}):
+                    item[field] = {**item.get(field, {}), p: source[field][p]}
+    item["insights"] = combined
 
 
 def merge(base: list[dict], ours: list[dict], theirs: list[dict]) -> list[dict]:
@@ -44,11 +86,29 @@ def merge(base: list[dict], ours: list[dict], theirs: list[dict]) -> list[dict]:
             out.append(th)
         else:
             first = th if RANK.get(th.get("status"), 0) >= RANK.get(o.get("status"), 0) else o
+            other = o if first is th else th
             both = {}
             for k in list(o) + [k for k in th if k not in o]:
                 ov, tv, bv = o.get(k), th.get(k), (ba or {}).get(k)
                 both[k] = ov if ov == tv or tv == bv else tv if ov == bv else first.get(k)
-            out.append({k: v for k, v in both.items() if k in first or v is not None})
+            item = {k: v for k, v in both.items() if k in first or v is not None}
+            if first.get("request_id") and first["request_id"] == other.get("request_id"):
+                merge_evidence(item, other, first)
+                _merge_analytics(item, first, other)
+            elif first.get("request_id") != other.get("request_id"):
+                # A replacement job must never inherit destinations from the old one.
+                # On a status tie, respect the branch which actually changed the job.
+                if (ba and first.get("status") == other.get("status")
+                        and first.get("request_id") == ba.get("request_id")):
+                    first = other
+                for field in ("request_id", "response", "status", "scheduled_for", "checked", "results",
+                              "platforms", "expected_platforms", "delivery_total", "urls", "views",
+                              "metrics", "insights", "error"):
+                    if field in first:
+                        item[field] = first[field]
+                    else:
+                        item.pop(field, None)
+            out.append(item)
     taken = {i["id"] for i in out}
     for th in theirs:
         item = t[th["id"]]

@@ -62,15 +62,15 @@ jobs:
           log="data/logs/checks-$(date +%F).log"
           echo "===== check $(date '+%F %H:%M') =====" >> "$log"
           rc=0
-          # A post can take a few minutes to reach all five platforms: look again
-          # every four minutes, up to five times, while one is still publishing.
-          for attempt in 1 2 3 4 5; do
+          # Save partial deliveries within the job deadline. The next hourly run
+          # continues any unfinished platform without sending the video again.
+          for attempt in 1 2 3; do
             python src/publish/post.py check >> "$log" 2>&1 || rc=$?
             grep '^checked ' "$log" | tail -1 | grep -q ', 0 still publishing' && break
-            sleep 240
+            if [ "$attempt" != 3 ]; then sleep 90; fi
           done
           # Views are refreshed four times a day, not on every hourly look.
-          case "$(date +%H)" in 03|13|18|22) python src/publish/post.py stats >> "$log" 2>&1 || true ;; esac
+          case "$(date +%H)" in 03|13|18|22) python src/publish/post.py stats >> "$log" 2>&1 || rc=$? ;; esac
           grep '^checked ' "$log" | tail -1 || true
           echo "rc=$rc" >> "$GITHUB_OUTPUT"
 
@@ -87,7 +87,7 @@ jobs:
       - name: Report
         run: |
           if [ "${{ steps.posts.outputs.rc }}" != "0" ]; then
-            echo "A post did not go out as planned. The details are in the private repository's log."
+            echo "A posting or analytics check needs attention. The details are in the private repository's log."
             exit 1
           fi
-          echo "every post that was due went out"
+          echo "no new delivery or analytics errors"

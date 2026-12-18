@@ -38,7 +38,7 @@ on:
         description: "How many clips to make (blank: the number in the settings)"
         default: ""
       state_branch:
-        description: "Branch of the private repository to save the records to"
+        description: "Use offline-trial for synthetic data. Real runs save to main, other dry runs to trial."
         default: "main"
       pretend_date:
         description: "Rehearse the featured-game schedule as if it were this date, YYYY-MM-DD (only with dry_run)"
@@ -57,7 +57,7 @@ permissions:
   actions: write        # only to re-enable this workflow's own schedule (last step)
 
 concurrency:
-  group: daily
+  group: ${{ inputs.state_branch == 'offline-trial' && 'offline-trial' || 'daily' }}
   cancel-in-progress: false
 
 env:
@@ -67,7 +67,38 @@ env:
   OPENSHORTS_SERVICES: backend
 
 jobs:
+  rehearsal:
+    if: github.event_name == 'workflow_dispatch' && inputs.dry_run && inputs.state_branch == 'offline-trial'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+    env:
+      CLIP_DRY_RUN: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install test dependencies
+        run: |
+          python -m pip install -q -r requirements.txt
+          if ! command -v ffmpeg; then
+            sudo apt-get update -q
+            sudo apt-get install -qy --no-install-recommends ffmpeg
+          fi
+          command -v ffmpeg
+          ffmpeg -hide_banner -filters 2>/dev/null | grep -E " ass +V->V"
+      - name: Offline screening, rendering, posting and analytics
+        run: |
+          test ! -e .env
+          test ! -e private
+          python -B -m unittest discover -s tests -v
   run:
+    if: inputs.state_branch != 'offline-trial'
     runs-on: ubuntu-latest
     timeout-minutes: 300
     steps:
@@ -198,7 +229,7 @@ jobs:
       - name: Save the records
         if: always() && steps.guard.outputs.done != 'true'
         env:
-          STATE_BRANCH: ${{ inputs.state_branch || 'main' }}
+          STATE_BRANCH: ${{ inputs.dry_run && 'trial' || 'main' }}
           ROUND: ${{ steps.guard.outputs.round }}
         run: |
           # Shared with the post check and the live watcher, which may be saving at

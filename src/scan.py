@@ -37,6 +37,7 @@ import chat_spikes  # noqa: E402
 sys.path.insert(0, str(ROOT / "src"))
 import progress  # noqa: E402
 from trending import Twitch  # noqa: E402
+from publish import insights  # noqa: E402
 
 hms = chat_spikes.hms
 
@@ -208,6 +209,10 @@ def moments_for_vod(vod: dict, viewer_clips: list[dict], per_vod: int) -> list[d
                 "clips": [[c["offset"], c["title"], c["views"]]],
                 "score": round(10 * math.log10(1 + c["views"]), 1), "why": "viewers clipped it",
             })
+    for m in out:
+        # A missing replay or an older moment outside the downloaded window
+        # cannot tell us whether chat was quiet.
+        m["chat_available"] = bool(msgs) and m["burst_start"] >= since
     # The strongest chat moments, plus the most-viewed clips viewers made while
     # chat stayed calm. Those score low on the chat scale, so without their own
     # places they would always be cut here and never be looked at.
@@ -345,6 +350,17 @@ def scan(a) -> None:
         make_clips(found, rules, a)
 
 
+def candidate_order(m: dict, bonuses: dict) -> tuple:
+    v = m["verdict"]
+    source = ("chat + viewer clip" if m.get("chatters") and m.get("viewer_clips")
+              else "chat" if m.get("chatters") else "viewer clip")
+    # Unknown chat coverage has no evidence either way. A viewer clip should
+    # not inherit a negative signal just because the replay failed to load.
+    bonus = bonuses.get(source, 0) if m.get("chat_available", True) else 0
+    return (v["rank"], v.get("standalone", 0), v.get("opening", 0), bonus,
+            source == "chat + viewer clip", m.get("happened") or "", m["score"])
+
+
 def make_clips(found: list[dict], rules: dict, a) -> int:
     """Judge the best of `found` and make `a.make` clips from what passes. Returns
     how many were made.
@@ -367,6 +383,9 @@ def make_clips(found: list[dict], rules: dict, a) -> int:
                     done.append((r["source"], float(r["start"]), float(r.get("end") or r["start"] + 60)))
 
     def eligible(m: dict) -> bool:
+        if (m["streamer"].casefold() in rules.get("skip_channels", set())
+                or m.get("campaign") != "general"):
+            return False
         if m["status"] == "approved" and m["permission"].strip():
             return True
         return rules["auto_approve"] and m["status"] in ("watching", "asked")
@@ -477,7 +496,7 @@ def make_clips(found: list[dict], rules: dict, a) -> int:
 
     total = pool + want
     t0 = progress.report("Finding the best moments", 0, total, "starting", step_seconds=150)
-    kept, unjudged, seen_per = [], [], defaultdict(int)
+    kept, unavailable, seen_per = [], 0, defaultdict(int)
     looked = looked_ours = looked_rest = 0
     for m in candidates:
         if looked >= pool:
@@ -504,12 +523,23 @@ def make_clips(found: list[dict], rules: dict, a) -> int:
         spec.write_text(json.dumps(m, ensure_ascii=False))
         rc = subprocess.run(clip_cmd(m, spec, "--judge-only"), env=env).returncode
         if rc == 0:
-            kept.append((json.loads(spec.read_text()), spec))
-        elif rc == 4:
-            unjudged.append((m, spec))
-
-    # Best first: the judge's rating, with the size of chat's reaction as tie-break.
-    kept.sort(key=lambda ms: (ms[0]["verdict"]["rank"], ms[0]["score"]), reverse=True)
+            try:
+                checked = json.loads(spec.read_text())
+                verdict = checked.get("verdict") or {}
+                if verdict.get("keep") is True and isinstance(verdict.get("rank"), (int, float)):
+                    kept.append((checked, spec))
+                    continue
+            except (OSError, ValueError, AttributeError):
+                pass
+        if rc != 3:  # Only an explicit rejection is a clean outcome.
+            unavailable += 1
+    # Compare like-for-like mature clips only. Feedback cannot change pass/fail
+    # or outrank a better verdict, even when a channel has a huge audience.
+    history = ROOT / "data" / "queue.json"
+    past = json.loads(history.read_text()) if history.exists() else []
+    insights.apply_seed(past, history.with_name("insights_seed.json"))
+    bonuses = insights.source_bonuses(past)
+    kept.sort(key=lambda pair: candidate_order(pair[0], bonuses), reverse=True)
     # The judge's own scores bunch at 8 and 9, so they barely order anything. The
     # candidates it kept are therefore compared with each other, several times in
     # different orders, and the average place decides. This only orders them: it
@@ -534,10 +564,9 @@ def make_clips(found: list[dict], rules: dict, a) -> int:
                 print("\nsome stretches are no longer on disk: keeping the judge's own order")
         except Exception as e:
             print(f"\nthe comparison could not run ({str(e)[:140]}): keeping the judge's own order")
-    if not kept and unjudged:
-        print("\nthe judge could not run; falling back to chat ranking with OpenShorts choosing the cuts")
-    order = kept + unjudged
-    print(f"\njudged {looked}: {len(kept)} worth clipping, {looked - len(kept) - len(unjudged)} rejected")
+    order = kept
+    print(f"\njudged {looked}: {len(kept)} worth clipping, {looked-len(kept)-unavailable} rejected, "
+          f"{unavailable} unavailable (never rendered)")
     for m, _ in kept:
         v = m["verdict"]
         print(f"   {v['rank']:>5}  {m['streamer'][:16]:<16} {hms(m['burst_start'])}  [{v['moment_type']}]  {v['hook']}")
@@ -570,7 +599,7 @@ def make_clips(found: list[dict], rules: dict, a) -> int:
                 continue                       # enough from tournament broadcasts today
             if rules.get("only_featured") and not confirmed(m):
                 continue
-            if float((m.get("verdict") or {}).get("rank", 99)) < float(rules.get("min_rank", 0)):
+            if float(m["verdict"]["rank"]) < float(rules.get("min_rank", 0)):
                 continue                       # passed, but not strong enough to post unasked
             if focus and not confirmed(m):
                 # Leave room for the featured clips still to come.
@@ -587,6 +616,7 @@ def make_clips(found: list[dict], rules: dict, a) -> int:
         feed = any(w in m["streamer"].lower() for w in rules["tournament_words"])
         label = f"{m['streamer']} at {hms(m['burst_start'])}"
         print(f"\n=== making clip {made + 1}/{want}: {label}", flush=True)
+        m["setup_featured"] = bool(focus and confirmed(m))
         m["pick"] = made + 1                       # which of the day's choices this was
         spec.write_text(json.dumps(m, ensure_ascii=False))
         progress.report("Finding the best moments", pool + made, total, f"making {label}", started_at=t0)
@@ -601,6 +631,7 @@ def make_clips(found: list[dict], rules: dict, a) -> int:
         elif rc == 3:
             print("    turned down on a closer look; moving on to the next candidate")
         else:
+            unavailable += 1
             print(f"    clip.py failed (exit {rc}); moving on")
     # Stretches downloaded for candidates that were not used.
     for leftover in (ROOT / "data" / "windows").glob("*.mp4"):
@@ -608,7 +639,7 @@ def make_clips(found: list[dict], rules: dict, a) -> int:
     print(f"\nmade {made} of {want} clips (judged {looked} candidates, {len(kept)} passed)")
     progress.report("Finding the best moments", total, total, f"{made} clips made from {looked} candidates",
                     started_at=t0, finished=True)
-    if looked and not made and a.allow_none:
+    if looked and not made and (a.allow_none or not unavailable):
         print("no clip came out of this round; the clips already scheduled stay as they are")
     elif looked and not made:
         # Candidates existed and not one clip came out: something is broken (a

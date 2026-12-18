@@ -91,15 +91,19 @@ def run_round(a, cfg: dict, log_path: Path) -> None:
                 [PY, "-u", scan, "--days", "2", "--vods", "1", "--since-hours", hours,
                  "--make", str(a.clips or 1), "--allow-none"]):
             failed.append("scan")
-        step(log, "round 3/4 give it the next slot", [PY, post, "plan", "--round"])
-        if cfg.get("auto_post"):
+        if step(log, "round 3/4 give it the next slot", [PY, post, "plan", "--round"]):
+            failed.append("plan")
+        if "plan" in failed:
+            log.write("\nPlanning failed. Skipping all sends.\n")
+        elif cfg.get("auto_post"):
             if step(log, "round 4/4 send to the platforms", [PY, post, "send"]):
                 failed.append("send")
             step(log, "one clip per slot", [PY, post, "settle"])
             if step(log, "did earlier posts go out", [PY, post, "check"]):
                 failed.append("posts")
         else:
-            step(log, "round 4/4 send (auto_post is off: showing what would go out)", [PY, post, "send"])
+            if step(log, "round 4/4 send (auto_post is off: showing what would go out)", [PY, post, "send"]):
+                failed.append("send")
             step(log, "one clip per slot", [PY, post, "settle"])
         step(log, "free disk space", [PY, str(ROOT / "src" / "cleanup.py")])
         summary = f"round finished {dt.datetime.now():%Y-%m-%dT%H:%M}" + (
@@ -174,8 +178,11 @@ def main() -> None:
         # Only streams from the last two days (a stream that ran overnight counts as today's).
         elif step(log, "2/5 scan and make clips", [PY, "-u", scan, "--days", "2", "--vods", "1", "--make", str(left)]):
             failed.append("scan")
-        step(log, "3/5 plan the queue", [PY, post, "plan"])
-        if cfg.get("auto_post"):
+        if step(log, "3/5 plan the queue", [PY, post, "plan"]):
+            failed.append("plan")
+        if "plan" in failed:
+            log.write("\nPlanning failed. Skipping all sends.\n")
+        elif cfg.get("auto_post"):
             if step(log, "4/5 send to the platforms", [PY, post, "send"]):
                 failed.append("send")
             if step(log, "did earlier posts go out", [PY, post, "check"]):
@@ -184,7 +191,8 @@ def main() -> None:
             step(log, "what is working", [PY, post, "report"])
             step(log, "followers", [PY, post, "growth"])
         else:
-            step(log, "4/5 send (auto_post is off: showing what would go out)", [PY, post, "send"])
+            if step(log, "4/5 send (auto_post is off: showing what would go out)", [PY, post, "send"]):
+                failed.append("send")
         step(log, "free disk space", [PY, str(ROOT / "src" / "cleanup.py")])
         summary = "finished" + (f" with problems in: {', '.join(failed)}" if failed else "")
         print(f"\ndaily run {summary}")

@@ -49,6 +49,8 @@ def done_with(item: dict, now: dt.datetime, keep_hours: float) -> bool:
     """True when this clip's file will never be needed again."""
     if item["status"] == "skipped":
         return True
+    if item.get("checked") in ("late", "wait"):
+        return False
     if item["status"] != "posted" or not item.get("urls") or not item.get("scheduled_for"):
         return False
     return now - dt.datetime.fromisoformat(item["scheduled_for"]) >= dt.timedelta(hours=keep_hours)

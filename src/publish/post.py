@@ -26,6 +26,11 @@ from zoneinfo import ZoneInfo
 
 import yaml
 
+if __package__:
+    from . import commerce, delivery, insights
+else:
+    import commerce, delivery, insights
+
 ROOT = Path(__file__).resolve().parent.parent.parent
 QUEUE = ROOT / "data" / "queue.json"
 TRACKER = ROOT / "tracker.csv"
@@ -52,7 +57,9 @@ def config() -> dict:
 
 
 def load() -> list[dict]:
-    return json.loads(QUEUE.read_text()) if QUEUE.exists() else []
+    items = json.loads(QUEUE.read_text()) if QUEUE.exists() else []
+    insights.apply_seed(items, QUEUE.with_name("insights_seed.json"))
+    return items
 
 
 def save(items: list[dict]) -> None:
@@ -89,6 +96,8 @@ def api_key() -> str:
 
 
 def client():
+    if os.environ.get("CLIP_DRY_RUN"):
+        sys.exit("error: provider access disabled in a dry run")
     key = api_key()
     if not key:
         sys.exit("error: UPLOAD_POST_API_KEY is empty in .env (needs an Upload-Post plan that includes TikTok)")
@@ -151,7 +160,7 @@ def paused_at(cfg: dict, when: dt.datetime) -> frozenset:
     """The platforms paused on `when`'s date (`paused` in the config). A value that
     is not a date keeps its platform paused: posting by mistake is the worse error."""
     day = when.astimezone(ZoneInfo(cfg["timezone"])).date()
-    out = set()
+    out = set(cfg.get("review_required") or [])
     for plat, until in (cfg.get("paused") or {}).items():
         try:
             if day <= dt.date.fromisoformat(str(until)):
@@ -162,6 +171,45 @@ def paused_at(cfg: dict, when: dt.datetime) -> frozenset:
                 print(f"warning: paused {plat}: {until!r} is not a date like 2027-01-12; keeping it paused")
             out.add(str(plat))
     return frozenset(out)
+
+
+def assign_daily_slot(cfg: dict, fresh: list[dict], slots: list[dt.datetime]) -> None:
+    """Change only fresh positions, keeping once-daily platforms and time slots fixed.
+
+    Alternate by local date, so each weekday sees both arms. Rotate on control
+    days and test a clear independent setup on the other days. Avoid creating
+    consecutive posts from the same streamer just to win this comparison.
+    """
+    n = min(len(fresh), len(slots))
+    daily = [idx for idx, slot in enumerate(slots[:n]) if limited_at(cfg, slot) - paused_at(cfg, slot)]
+    if n < 2 or len(daily) != 1:
+        return
+    idx = daily[0]
+    ordinal = slots[idx].date().toordinal()
+    arm = "standalone" if ordinal % 2 else "rotation"
+
+    def clarity(x):
+        score = x.get("judge") or {}
+        return (score.get("standalone", 0), score.get("opening", 0),
+                score.get("payoff", 0), score.get("overall", 0))
+
+    pool = fresh[:n]
+    if arm == "standalone":
+        priority = sorted(range(n), key=lambda j: clarity(pool[j]), reverse=True)
+    else:
+        priority = [(ordinal // 2 + j) % n for j in range(n)]
+
+    def order(j):
+        rest = pool[:j] + pool[j+1:]
+        return rest[:idx] + [pool[j]] + rest[idx:]
+
+    def repeats(j):
+        sequence = order(j)
+        return sum(a.get("streamer") == b.get("streamer") for a, b in zip(sequence, sequence[1:]))
+
+    winner = min(priority, key=repeats)
+    fresh[:n] = order(winner)
+    fresh[idx].update(slot_policy=arm, slot_alternatives=n, slot_adjusted=winner != priority[0])
 
 
 def plan_fresh(cfg: dict, items: list[dict], now: dt.datetime) -> tuple[list[dict], list[tuple]]:
@@ -177,9 +225,12 @@ def plan_fresh(cfg: dict, items: list[dict], now: dt.datetime) -> tuple[list[dic
     tz = ZoneInfo(cfg["timezone"])
     soon = now + dt.timedelta(minutes=30)
     times = sorted(dt.time.fromisoformat(x) for x in cfg["slots"])
+    # Existing ready jobs or confirmed deliveries must never be displaced on a retry.
+    protected = {dt.datetime.fromisoformat(i["scheduled_for"]) for i in items if i.get("scheduled_for")
+                 and (i["status"] == "ready" or delivery.has_success(i) or i.get("live"))}
     slots, day = [], now.date()
     while len(slots) < len(times) * 12:
-        slots += [w for w in (dt.datetime.combine(day, t, tz) for t in times) if w >= soon]
+        slots += [w for w in (dt.datetime.combine(day, t, tz) for t in times) if w >= soon and w not in protected]
         day += dt.timedelta(days=1)
     keep_days = float(cfg.get("reserve_days", 3))
 
@@ -188,10 +239,12 @@ def plan_fresh(cfg: dict, items: list[dict], now: dt.datetime) -> tuple[list[dic
     fresh = by_streamer([i for i in items if i["status"] == "ready" and not i["scheduled_for"] and not i.get("live")])
     reserve = [i for i in items if i["status"] == "scheduled" and i.get("scheduled_for") and not i.get("live")
                and dt.datetime.fromisoformat(i["scheduled_for"]) > soon]
+    reserve = [i for i in reserve if not delivery.has_success(i)]
     reserve.sort(key=lambda i: ((i.get("judge") or {}).get("overall", 0), float(i.get("score") or 0)), reverse=True)
 
     placed, changes = [], []
     today, later = slots[:len(times)], slots[len(times):]
+    assign_daily_slot(cfg, fresh, today)
     for item in fresh[:len(today)]:
         item["scheduled_for"] = today.pop(0).isoformat()
         dress(item, items)
@@ -228,17 +281,15 @@ def plan_fresh(cfg: dict, items: list[dict], now: dt.datetime) -> tuple[list[dic
 
 
 def plan_round(cfg: dict, items: list[dict], now: dt.datetime) -> list[dict]:
-    """A round between daily runs: its clip takes the next slot, whoever holds it.
-
-    Nothing already scheduled is touched here. The clip that held the slot is
-    withdrawn by `settle`, and only once the new one is safely at Upload-Post.
-    """
+    """A round may fill a gap. Never book over an outstanding job."""
     tz = ZoneInfo(cfg["timezone"])
     soon = now + dt.timedelta(minutes=30)
     times = sorted(dt.time.fromisoformat(x) for x in cfg["slots"])
+    busy = {dt.datetime.fromisoformat(i["scheduled_for"]) for i in items if i.get("scheduled_for")
+            and (i.get("status") in ("ready", "scheduled", "posted") or delivery.has_success(i))}
     slots, day = [], now.date()
     while len(slots) < len(times) * 2:
-        slots += [w for w in (dt.datetime.combine(day, t, tz) for t in times) if w >= soon]
+        slots += [w for w in (dt.datetime.combine(day, t, tz) for t in times) if w >= soon and w not in busy]
         day += dt.timedelta(days=1)
     placed = []
     for item in by_streamer([i for i in items if i["status"] == "ready" and not i["scheduled_for"]
@@ -254,13 +305,14 @@ def settle(cfg: dict, items: list[dict], really: bool) -> None:
     older one held, the older one is withdrawn from Upload-Post, provided the
     newer one was handed over. A round's clip that could not be handed over is
     dropped instead, and the older clip keeps its slot."""
+    really = really and not os.environ.get("CLIP_DRY_RUN")
     api = None
     by_slot: dict[str, list[dict]] = {}
     for i in items:
         if i.get("scheduled_for") and i["status"] in ("ready", "scheduled"):
             by_slot.setdefault(i["scheduled_for"], []).append(i)
     for slot, group in sorted(by_slot.items()):
-        if len(group) < 2:
+        if len(group) < 2 or any(delivery.has_success(i) for i in group):
             continue
         when = dt.datetime.fromisoformat(slot).strftime("%a %d %b %H:%M")
         group.sort(key=lambda i: str(i.get("created", "")))
@@ -280,16 +332,16 @@ def settle(cfg: dict, items: list[dict], really: bool) -> None:
             if not really:
                 continue
             try:
-                if old["status"] == "scheduled" and job:
+                if old["status"] == "scheduled":
                     api = api or client()
-                    api.cancel_scheduled(job)
+                    safe_cancel(api, old)
                 old["status"], old["scheduled_for"] = "skipped", None
                 old["note"] = f"withdrawn: {newest['id']}, made in a later round, took its slot"
             except Exception as e:
                 # Two clips in one slot would both go out: take the new one back instead.
                 print(f"      could not withdraw it ({str(e)[:160]}); withdrawing {newest['id']} instead")
                 try:
-                    api.cancel_scheduled((newest.get("response") or {}).get("job_id"))
+                    safe_cancel(api, newest)
                     newest["status"], newest["scheduled_for"] = "skipped", None
                     newest["note"] = "withdrawn: the clip it was to replace could not be withdrawn"
                 except Exception as e2:
@@ -300,16 +352,22 @@ def settle(cfg: dict, items: list[dict], really: bool) -> None:
 
 def apply_changes(cfg: dict, items: list[dict], changes: list[tuple], really: bool) -> None:
     """Carry out plan_fresh's moves and withdrawals at Upload-Post (or only print them)."""
+    really = really and not os.environ.get("CLIP_DRY_RUN")
     api = client() if really and changes else None
     for what, item, when in changes:
+        if delivery.has_success(item):
+            continue
         job = (item.get("response") or {}).get("job_id")
         was = dt.datetime.fromisoformat(item["scheduled_for"]).strftime("%a %d %b %H:%M")
         if what == "move":
             print(f"{'MOVE' if really else 'would move'}  {item['id']}  {was} -> {when:%a %d %b %H:%M}")
             if really and job:
                 try:
-                    api.edit_scheduled(job, scheduled_date=when.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                                       timezone=cfg["timezone"])
+                    reply = api.edit_scheduled(
+                        job, scheduled_date=when.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        timezone=cfg["timezone"])
+                    if not isinstance(reply, dict) or reply.get("success") is not True:
+                        raise ValueError("provider did not confirm the move")
                     item["scheduled_for"] = when.isoformat()
                 except Exception as e:
                     print(f"      could not move it ({str(e)[:160]}); it stays at {was}")
@@ -317,7 +375,7 @@ def apply_changes(cfg: dict, items: list[dict], changes: list[tuple], really: bo
             print(f"{'WITHDRAW' if really else 'would withdraw'}  {item['id']}  {was}  (newer clips took its place)")
             if really and job:
                 try:
-                    api.cancel_scheduled(job)
+                    safe_cancel(api, item)
                     item["status"], item["scheduled_for"] = "skipped", None
                     item["note"] = "withdrawn: newer clips took its place"
                 except Exception as e:
@@ -392,8 +450,8 @@ def caption(item: dict, platform: str) -> str:
     base = cap["instagram"] if platform in ("instagram", "facebook") else cap["tiktok"]
     # Strip the credit that clip.py appended; it is rebuilt below in one format.
     base = re.sub(r"\s*\(🎥[^)]*\)?\s*$", "", base).strip()
-    if item.get("style") == "short":
-        base = item["hook"].rstrip(".") + ("" if item["hook"].rstrip().endswith("?") else "")
+    if item.get("style") == "short" and item.get("hook"):
+        base = item["hook"].rstrip(".")
     # Name the channel in words: a Twitch login is not always the same handle
     # on Instagram or X, and an @ there could tag a stranger.
     # The streamer and the game are named in plain words on every platform: that
@@ -424,6 +482,8 @@ def youtube_title(item: dict) -> str:
     title = item["captions"]["youtube_title"].strip()
     game = item.get("game") or ""
     short = SHORT_GAME.get(game, game)
+    if not title or re.search(r"\b(has a (funny|crazy|shocking) moment|then this happens|wait for it)\b", title, re.I):
+        title = item.get("hook") or re.sub(r"\s*\(🎥.*$", "", item["captions"]["tiktok"]).strip()
     # People search Shorts by game: make sure the title names it.
     named = any(w.lower() in title.lower() for w in (game, short) if w)
     if game and not named and len(title) + len(short) + 3 <= 95:
@@ -433,6 +493,7 @@ def youtube_title(item: dict) -> str:
 
 def upload_args(cfg: dict, item: dict, every_platform: bool = False) -> dict:
     """Exactly what is handed to Upload-Post for one clip."""
+    commerce.check_organic(cfg, item, ROOT / "config")
     platforms = list(cfg["platforms"])
     if item.get("picture") == "real_life" and "instagram" in platforms:
         # Five of six IRL clips got no Instagram reach at all (13 Dec review):
@@ -448,10 +509,12 @@ def upload_args(cfg: dict, item: dict, every_platform: bool = False) -> dict:
     # date keeps the platform paused: posting by mistake is the worse error.
     paused = paused_at(cfg, dt.datetime.fromisoformat(item["scheduled_for"]))
     platforms = [p for p in platforms if p not in paused]
-    # `post.py now` is an explicit request and goes everywhere.
+    # A manual request still obeys the pause and commercial safeguards.
     if not every_platform:
         allowed = limited_at(cfg, dt.datetime.fromisoformat(item["scheduled_for"]))
         platforms = [p for p in platforms if p not in once_a_day(cfg) or p in allowed]
+    if not platforms:
+        raise ValueError("no eligible platforms at this slot")
     args = {
         "video_path": item["video"],
         "user": cfg["profile"],
@@ -485,8 +548,28 @@ def upload_args(cfg: dict, item: dict, every_platform: bool = False) -> dict:
     return args
 
 
+def safe_cancel(api, item: dict) -> dict:
+    """Refuse to cancel a job after the slot, on a delivery, or on ambiguous acknowledgement."""
+    job = (item.get("response") or {}).get("job_id")
+    if (not job or delivery.has_success(item) or not item.get("scheduled_for")
+            or dt.datetime.fromisoformat(item["scheduled_for"]) <= dt.datetime.now(dt.timezone.utc)):
+        raise ValueError("cannot safely replace an elapsed or unverified job")
+    result = api.cancel_scheduled(job)
+    if not isinstance(result, dict) or result.get("success") is not True:
+        raise ValueError("provider did not confirm cancellation")
+    return result
+
+
+def clear_cancelled_job(item: dict) -> None:
+    for key in ("response", "results", "checked", "delivery_total", "platforms", "expected_platforms",
+                "error", "urls", "insights", "metrics"):
+        item.pop(key, None)
+    item.update(request_id=None, status="ready", views={})
+
+
 def send(cfg: dict, items: list[dict], really: bool, verbose: bool = False) -> int:
     """Hand the planned clips to Upload-Post. Returns how many could not be handed over."""
+    really = really and not os.environ.get("CLIP_DRY_RUN")
     todo = [i for i in items if i["status"] == "ready" and i["scheduled_for"] and not i.get("_held")]
     todo.sort(key=lambda i: i["scheduled_for"])
     if not todo:
@@ -496,9 +579,26 @@ def send(cfg: dict, items: list[dict], really: bool, verbose: bool = False) -> i
         sys.exit("error: set `profile` in config/posting.yaml to your Upload-Post profile name")
     if really and "facebook" in cfg["platforms"] and not cfg.get("facebook_page_id"):
         sys.exit("error: facebook is in `platforms` but facebook_page_id is empty")
-    api = client() if really else None
+    api = None
+    blocked = 0
     for i in todo:
-        args = upload_args(cfg, i)
+        try:
+            if delivery.has_success(i) or i.get("request_id"):
+                raise ValueError("existing delivery or provider job")
+            if really and dt.datetime.fromisoformat(i["scheduled_for"]) <= dt.datetime.now(dt.timezone.utc):
+                raise ValueError("slot already elapsed")
+            if any(other is not i and other.get("scheduled_for")
+                   and dt.datetime.fromisoformat(other["scheduled_for"]) == dt.datetime.fromisoformat(i["scheduled_for"])
+                   and other["status"] in ("scheduled", "posted") for other in items):
+                raise ValueError("another job still holds this slot")
+            args = upload_args(cfg, i)
+        except ValueError as exc:
+            print(f"BLOCKED {i['id']}: {exc}")
+            blocked += 1
+            if really:
+                i.update(status="failed", error=str(exc))
+                save(items)
+            continue
         when = dt.datetime.fromisoformat(i["scheduled_for"]).strftime("%a %d %b %H:%M")
         print(f"{'SEND' if really else 'would send'}  {i['id']}  {when}  -> {', '.join(args['platforms'])}")
         print(f"      {Path(i['video']).name}   [caption style: {i.get('style', 'long')}]")
@@ -512,10 +612,15 @@ def send(cfg: dict, items: list[dict], really: bool, verbose: bool = False) -> i
             continue
         if not Path(i["video"]).exists():
             i["status"], i["error"] = "failed", "video file is gone"
+            save(items)
             continue
         try:
+            api = api or client()
             video = args.pop("video_path")
             res = api.upload_video(video, **args)
+            if res.get("success") is False or not (res.get("request_id") or res.get("job_id")):
+                raise ValueError("provider did not confirm a job ID")
+            i["platforms"] = list(args["platforms"])
             i["request_id"] = res.get("request_id") or res.get("job_id")
             i["status"] = "scheduled"
             i["response"] = {k: res[k] for k in ("success", "message", "job_id", "request_id") if k in res}
@@ -525,7 +630,7 @@ def send(cfg: dict, items: list[dict], really: bool, verbose: bool = False) -> i
         save(items)
     if not really:
         print("\nNothing was sent. Set auto_post: true in config/posting.yaml, or add --yes for this run.")
-    return sum(1 for i in todo if i["status"] == "failed")
+    return sum(1 for i in todo if i["status"] == "failed") if really else blocked
 
 
 def post_now(cfg: dict, items: list[dict], ids: list[str], every_platform: bool = True) -> None:
@@ -535,6 +640,8 @@ def post_now(cfg: dict, items: list[dict], ids: list[str], every_platform: bool 
     A clip that already has a slot in Upload-Post is withdrawn there first, so it
     cannot go out a second time when its slot comes round.
     """
+    if os.environ.get("CLIP_DRY_RUN") or len(set(ids)) != len(ids):
+        sys.exit("immediate posting blocked during a trial or for duplicate ids")
     api = client()
     tz = ZoneInfo(cfg["timezone"])
     for cid in ids:
@@ -542,15 +649,18 @@ def post_now(cfg: dict, items: list[dict], ids: list[str], every_platform: bool 
         if not hit:
             sys.exit(f"error: no clip with id {cid}")
         i = hit[0]
+        if delivery.has_success(i) or (i["status"] == "ready" and i.get("request_id")):
+            sys.exit(f"error: {cid} has delivery evidence or an existing request")
         if i["status"] not in ("ready", "scheduled"):
             sys.exit(f"error: {cid} is {i['status']}; only ready or scheduled clips can be posted")
         if not Path(i["video"]).exists():
             sys.exit(f"error: the video file for {cid} is gone")
     for cid in ids:
         i = next(i for i in items if i["id"] == cid)
-        old_job = (i.get("response") or {}).get("job_id")
-        if i["status"] == "scheduled" and old_job:
-            res = api.cancel_scheduled(old_job)
+        upload_args(cfg, {**i, "scheduled_for": dt.datetime.now(tz).isoformat()}, every_platform)
+        if i["status"] == "scheduled":
+            res = safe_cancel(api, i)
+            clear_cancelled_job(i)
             print(f"{cid}: slot withdrawn ({res.get('message') or res})")
         i["scheduled_for"] = dt.datetime.now(tz).isoformat(timespec="seconds")
         i["status"] = "ready"
@@ -561,10 +671,12 @@ def post_now(cfg: dict, items: list[dict], ids: list[str], every_platform: bool 
         print(f"POST NOW  {cid}  -> {', '.join(args['platforms'])}   {Path(video).name}")
         try:
             res = api.upload_video(video, **args)
+            if res.get("success") is False or not (res.get("request_id") or res.get("job_id")):
+                raise ValueError("provider did not confirm a job ID")
+            i["platforms"] = list(args["platforms"])
             i["request_id"] = res.get("request_id") or res.get("job_id")
             i["status"] = "scheduled"          # `stats` turns this into posted once views come back
             i["response"] = {k: res[k] for k in ("success", "message", "job_id", "request_id") if k in res}
-            i["platforms"] = list(args["platforms"])
             print(f"      accepted: request {i['request_id']}")
         except Exception as e:
             i["status"], i["error"] = "failed", str(e)[:300]
@@ -632,6 +744,8 @@ def post_live(cfg: dict, items: list[dict], really: bool, when: dt.datetime | No
 def resend(cfg: dict, items: list[dict], ids: list[str]) -> None:
     """Withdraw scheduled clips and schedule them again at the same slot, with the
     platforms and text the config gives today (used after adding a platform)."""
+    if os.environ.get("CLIP_DRY_RUN") or len(set(ids)) != len(ids):
+        sys.exit("resend blocked during a trial or for duplicate ids")
     api = client()
     now = dt.datetime.now(dt.timezone.utc)
     todo = []
@@ -639,7 +753,7 @@ def resend(cfg: dict, items: list[dict], ids: list[str]) -> None:
         i = next((i for i in items if i["id"] == cid), None)
         if not i:
             sys.exit(f"error: no clip with id {cid}")
-        if i["status"] != "scheduled" or dt.datetime.fromisoformat(i["scheduled_for"]) <= now:
+        if delivery.has_success(i) or i["status"] != "scheduled" or dt.datetime.fromisoformat(i["scheduled_for"]) <= now:
             print(f"{cid}: left alone (not waiting for a future slot)")
             continue
         if not Path(i["video"]).exists():
@@ -647,11 +761,9 @@ def resend(cfg: dict, items: list[dict], ids: list[str]) -> None:
             continue
         todo.append(i)
     for i in todo:
-        job = (i.get("response") or {}).get("job_id")
-        if job:
-            res = api.cancel_scheduled(job)
-            print(f"{i['id']}: withdrawn ({res.get('message') or res})")
-        i["status"] = "ready"
+        upload_args(cfg, i)
+        safe_cancel(api, i)
+        clear_cancelled_job(i)
         save(items)
         for other in items:
             other["_held"] = other is not i
@@ -688,28 +800,8 @@ GRACE_MINUTES = 6         # how soon after its slot a post is first asked about
 
 
 def outcome(res: dict, minutes_late: float) -> tuple[str, dict]:
-    """Read Upload-Post's answer about one upload.
-
-    Returns (state, per-platform results). state is `ok` (live everywhere),
-    `partial` (live on some platforms, failed on others), `failed` (live
-    nowhere), `late` (still not published well after its slot) or `wait`.
-    """
-    rows = {}
-    for r in res.get("results") or []:
-        if r.get("platform"):
-            rows[r["platform"]] = {
-                "ok": bool(r.get("success")),
-                "url": r.get("post_url") or r.get("url") or "",
-                "error": str(r.get("error_message") or r.get("error") or r.get("message") or "")[:200]}
-    total = int(res.get("total") or len(rows) or 0)
-    finished = (str(res.get("status", "")).lower() in ("completed", "finished", "failed", "error")
-                or (total and int(res.get("completed") or 0) >= total))
-    if not finished:
-        return ("late" if minutes_late > 90 else "wait"), rows
-    good = [p for p, r in rows.items() if r["ok"]]
-    if rows and len(good) == len(rows):
-        return "ok", rows
-    return ("partial" if good else "failed"), rows
+    """Read one status answer without prior observations."""
+    return delivery.reconcile({}, res, minutes_late)
 
 
 def check(cfg: dict, items: list[dict]) -> int:
@@ -723,10 +815,8 @@ def check(cfg: dict, items: list[dict]) -> int:
     now = dt.datetime.now(dt.timezone.utc)
     checked = problems = waiting = 0
     for i in items:
-        if i["status"] not in ("scheduled", "posted") or not i.get("request_id") or not i.get("scheduled_for"):
+        if not delivery.needs_check(i):
             continue
-        if i.get("checked") in ("ok", "partial"):
-            continue                                   # settled on an earlier check
         late = (now - dt.datetime.fromisoformat(i["scheduled_for"])).total_seconds() / 60
         if late < GRACE_MINUTES:
             continue
@@ -734,17 +824,18 @@ def check(cfg: dict, items: list[dict]) -> int:
             res = api.get_status(i["request_id"])
         except Exception as e:                         # a hiccup on their side is not a failed post
             print(f"{i['id']}: could not ask Upload-Post ({str(e)[:120]})")
+            waiting += 1
+            if late > 90 and i.get("checked") != "late":
+                i["checked"] = "late"
+                problems += 1
             continue
-        state, rows = outcome(res, late)
+        before = i.get("checked")
+        state, rows = delivery.reconcile(i, res, late)
         checked += 1
         if state == "wait":
             waiting += 1
             continue
-        new = i.get("checked") != state                # say it once, not at every check
-        i["checked"], i["results"] = state, rows
-        for plat, r in rows.items():
-            if r["url"]:
-                i.setdefault("urls", {})[plat] = r["url"]
+        new = before != state
         when = dt.datetime.fromisoformat(i["scheduled_for"]).strftime("%a %d %b %H:%M")
         if state == "ok":
             i["status"] = "posted"
@@ -758,7 +849,8 @@ def check(cfg: dict, items: list[dict]) -> int:
             i["status"], i["error"] = "failed", "; ".join(f"{p}: {e}" for p, e in bad.items())[:300]
             print(f"{i['id']}  {when}  PROBLEM: did not go out on any platform")
         else:
-            print(f"{i['id']}  {when}  PROBLEM: still not published {late:.0f} minutes after its slot")
+            good = ", ".join(sorted(p for p, r in rows.items() if r["ok"])) or "none"
+            print(f"{i['id']}  {when}  PROBLEM: unfinished after {late:.0f} minutes, confirmed on {good}")
         for plat, err in bad.items():
             print(f"        {plat}: {err}")
         problems += 1 if new else 0
@@ -767,40 +859,78 @@ def check(cfg: dict, items: list[dict]) -> int:
     return problems
 
 
+def video_views(item: dict) -> int:
+    """Exclude impression and reach proxies, including old X counts."""
+    total = 0
+    for platform, value in item.get("views", {}).items():
+        if platform == "x":
+            continue
+        sample = item.get("insights", {}).get(platform, {}).get("latest", {})
+        if sample:
+            if sample.get("metric") in insights.VIEW_KEYS:
+                total += sample["count"]
+        else:
+            pair = insights.counter(platform, item.get("metrics", {}).get(platform, {}))
+            if pair and pair[0] in insights.VIEW_KEYS:
+                total += value
+    return total
+
+
+def analytics_due(items: list[dict], now: dt.datetime) -> list[dict]:
+    """Capture young posts first. Older totals need only one daily refresh."""
+    def recent(i, field, hours):
+        try:
+            when = dt.datetime.fromisoformat(i[field])
+            return dt.timedelta(0) <= now - when < dt.timedelta(hours=hours)
+        except (KeyError, TypeError, ValueError):
+            return False
+
+    posts = [i for i in items if i.get("status") == "posted" and i.get("request_id")]
+    young = [i for i in posts if recent(i, "scheduled_for", 96)]
+    older = [i for i in posts if not recent(i, "scheduled_for", 96)
+             and not recent(i, "stats_checked_at", 24)]
+    return young + older
+
+
 def stats(cfg: dict, items: list[dict]) -> None:
     api = client()
     raw_dir = ROOT / "data" / "stats_raw"
     raw_dir.mkdir(parents=True, exist_ok=True)
     now = dt.datetime.now(dt.timezone.utc)
-    for i in items:
-        if i["status"] != "posted" or not i["request_id"]:
-            continue                                   # `check` decides what counts as posted
+    successes = 0
+    due = analytics_due(items, now)
+    for i in due:
         try:
             res = api.get_post_analytics(i["request_id"])
         except Exception as e:
             print(f"{i['id']}: {str(e)[:120]}")
             continue
         (raw_dir / f"{i['id']}.json").write_text(json.dumps(res, indent=1, default=str))
-        views = {}
-        for platform, row in _rows(res).items():
+        rows = _rows(res)
+        insights.record(i, rows, now=now)
+        if any(isinstance(row, dict) and row.get("success") is not False and
+               isinstance(row.get("post_metrics", row), dict) and insights.counter(p, row.get("post_metrics", row))
+               for p, row in rows.items() if p in insights.PLATFORMS):
+            successes += 1
+            i["stats_checked_at"] = now.isoformat(timespec="seconds")
+        for platform, row in rows.items():
+            if row.get("success") is False:
+                continue
             m = row.get("post_metrics") if isinstance(row.get("post_metrics"), dict) else row
-            for k in VIEW_KEYS:
-                if isinstance(m.get(k), (int, float)):
-                    views[platform] = int(m[k])
-                    break
-            if row.get("post_url"):
+            latest = i.get("insights", {}).get(platform, {}).get("latest", {})
+            if latest.get("metric") in insights.VIEW_KEYS or (platform == "x" and latest.get("metric") == "impressions"):
+                i.setdefault("views", {})[platform] = latest["count"]
+            if row.get("post_url") and not i.get("urls", {}).get(platform):
                 i.setdefault("urls", {})[platform] = row["post_url"]
-        if views:
-            i["views"] = views
-        # Keep the fuller numbers too (engaged views and view percentage on Shorts,
-        # reach, shares and watch time on Instagram): they say more than raw views.
-        for platform, row in _rows(res).items():
-            m = row.get("post_metrics") if isinstance(row.get("post_metrics"), dict) else {}
-            keep = {k: v for k, v in m.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
+            keep = {k: v for k, v in m.items() if type(v) in (int, float)}
             if keep:
                 i.setdefault("metrics", {})[platform] = keep
-        print(f"{i['id']}  {sum(views.values()):>8,} views  {views}  {Path(i['video']).name[:50]}")
+        print(f"{i['id']}  {video_views(i):>8,} video views  {i.get('views', {})}")
     save(items)
+    summary = insights.digest(items) + "\n" + commerce.write_ledger(items, ROOT / "data")
+    (ROOT / "data" / "clip_performance.txt").write_text(summary + "\n")
+    if due and not successes:
+        sys.exit("no usable analytics in this run")
 
 
 def growth(cfg: dict) -> None:
@@ -833,14 +963,16 @@ def growth(cfg: dict) -> None:
 
 def report(items: list[dict]) -> None:
     """Average views per clip, split every way that can be changed."""
+    print(insights.digest(items))
     posted = [i for i in items if i.get("views")]
     if not posted:
         print("no view data yet: post some clips, wait a day, then run `post.py stats` and this again")
         return
+    print("Latest play totals across varying destinations. Use timed platform medians above for comparisons.")
     def table(title, key):
         groups: dict[str, list[int]] = {}
         for i in posted:
-            groups.setdefault(str(key(i)), []).append(sum(i["views"].values()))
+            groups.setdefault(str(key(i)), []).append(video_views(i))
         print(f"\n{title:<22} {'clips':>5} {'avg views':>10} {'best':>8}")
         for name, v in sorted(groups.items(), key=lambda kv: -sum(kv[1]) / len(kv[1])):
             print(f"{name[:22]:<22} {len(v):>5} {sum(v) / len(v):>10,.0f} {max(v):>8,}")
@@ -878,7 +1010,7 @@ def report(items: list[dict]) -> None:
     plats: dict[str, list[int]] = {}
     for i in posted:
         for p, v in i["views"].items():
-            plats.setdefault(p, []).append(v)
+            plats.setdefault("X impressions" if p == "x" else p, []).append(v)
     print(f"\n{'platform':<22} {'clips':>5} {'avg views':>10} {'best':>8}")
     for p, v in sorted(plats.items(), key=lambda kv: -sum(kv[1]) / len(kv[1])):
         print(f"{p:<22} {len(v):>5} {sum(v) / len(v):>10,.0f} {max(v):>8,}")
@@ -894,7 +1026,7 @@ def show(items: list[dict]) -> None:
     for i in items:
         slot = dt.datetime.fromisoformat(i["scheduled_for"]).strftime("%a %d %b %H:%M") if i["scheduled_for"] else "-"
         print(f"{i['id']:<6} {i['status']:<10} {slot:<17} {i.get('streamer', '')[:14]:<14} "
-              f"{sum(i['views'].values()) if i['views'] else 0:>8,}  {Path(i['video']).name[:60]}")
+              f"{video_views(i):>8,}  {Path(i['video']).name[:60]}")
 
 
 def main() -> None:
@@ -903,7 +1035,7 @@ def main() -> None:
     sub.add_parser("list")
     k = sub.add_parser("plan")
     k.add_argument("--round", action="store_true",
-                   help="a round between daily runs: the new clip takes the next slot, whoever holds it")
+                   help="a round between daily runs: the new clip takes the next free slot")
     sub.add_parser("settle", help="after a round's send: withdraw the older clip from a slot that now has two")
     s = sub.add_parser("send")
     s.add_argument("--yes", action="store_true", help="really post, for this run, even if auto_post is false")
@@ -964,11 +1096,11 @@ def main() -> None:
         if not hit:
             sys.exit(f"error: no clip with id {a.id}")
         job = (hit[0].get("response") or {}).get("job_id")
-        if hit[0]["status"] == "posted":
+        if delivery.has_success(hit[0]) or os.environ.get("CLIP_DRY_RUN"):
             sys.exit(f"error: {a.id} is already posted; delete it on the platforms themselves")
-        if hit[0]["status"] == "scheduled" and job:
+        if hit[0]["status"] == "scheduled":
             # Already handed to Upload-Post: withdraw it there too, or it still goes out.
-            res = client().cancel_scheduled(job)
+            res = safe_cancel(client(), hit[0])
             print(f"withdrawn from Upload-Post: {res.get('message') or res}")
         hit[0]["status"], hit[0]["scheduled_for"] = "skipped", None
         save(items)
