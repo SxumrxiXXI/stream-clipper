@@ -366,14 +366,19 @@ def scan(a) -> None:
         make_clips(found, rules, a)
 
 
-def candidate_order(m: dict, bonuses: dict) -> tuple:
+def candidate_order(m: dict, bonuses: dict, prefer_brief: bool = False) -> tuple:
     v = m["verdict"]
     source = ("chat + viewer clip" if m.get("chatters") and m.get("viewer_clips")
               else "chat" if m.get("chatters") else "viewer clip")
     # Unknown chat coverage has no evidence either way. A viewer clip should
     # not inherit a negative signal just because the replay failed to load.
     bonus = bonuses.get(source, 0) if m.get("chat_available", True) else 0
-    return (v["rank"], v.get("standalone", 0), v.get("opening", 0), bonus,
+    # Estimate the natural edit with the existing 1.5s tail. Speech fitting
+    # still owns the exact cut. Never trim the setup or reaction to qualify.
+    start, event, end = (v.get(k) for k in ("start", "payoff_at", "end"))
+    brief = (prefer_brief and all(type(x) in (int, float) for x in (start, event, end))
+             and 0 <= start <= event < end and 12 <= end - start + 1.5 <= 16)
+    return (v["rank"], v.get("standalone", 0), v.get("opening", 0), bonus, brief,
             source == "chat + viewer clip", m.get("happened") or "", m["score"])
 
 
@@ -553,7 +558,8 @@ def make_clips(found: list[dict], rules: dict, a) -> int:
     past = json.loads(history.read_text()) if history.exists() else []
     insights.apply_seed(past, history.with_name("insights_seed.json"))
     bonuses = insights.source_bonuses(past)
-    kept.sort(key=lambda pair: candidate_order(pair[0], bonuses), reverse=True)
+    prefer_brief = insights.length_signal(past)["active"]
+    kept.sort(key=lambda pair: candidate_order(pair[0], bonuses, prefer_brief), reverse=True)
     # The judge's own scores bunch at 8 and 9, so they barely order anything. The
     # candidates it kept are therefore compared with each other, several times in
     # different orders, and the average place decides. This only orders them: it

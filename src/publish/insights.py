@@ -286,6 +286,26 @@ def digest(items: list[dict], now: dt.datetime | None = None) -> str:
                 arm_rows = [i for i in reading if i.get("reading_band") == band and i["reading_arm"] == arm]
                 samples = [s for i in arm_rows if (s := _sample(i, "tiktok"))]
                 lines.append(f"  {band} chars {arm} {len(samples)}/{len(arm_rows)}  {_summary(samples)}".rstrip())
+    cues = [i for i in closed if i.get("cue_arm") in ("detail", "stakes")
+            and i.get("cue_stratum") in ("featured", "other") and i.get("hook_rendered")]
+    if cues:
+        lines.append("On-screen wording · 24–48h by game group. Rates use only measured posts.")
+        for group in ("featured", "other"):
+            for arm in ("detail", "stakes"):
+                shown = [i for i in cues if i["cue_stratum"] == group and i["cue_arm"] == arm]
+                for p in PLATFORMS:
+                    expected = [i for i in shown if p in i.get("insights", {}) or i.get("urls", {}).get(p)
+                                or i.get("results", {}).get(p, {}).get("ok")]
+                    if expected:
+                        samples = [s for i in expected if (s := _sample(i, p))]
+                        unit = "impressions" if p == "x" else "views"
+                        typical = median(s["count"] for s in samples) if samples else "unavailable"
+                        lines.append(f"  {group} {arm} {p} {len(samples)}/{len(expected)}  "
+                                     f"median {typical} {unit}  {_summary(samples)}".rstrip())
+    signal = length_signal(items, now)
+    mode = "prefer 12–16s on ties" if signal["active"] else "no preference"
+    lines.append(f"Duration · {mode} · two closed weeks · matched slots {signal['slots']} · "
+                 f"12–16s n={signal['brief']}, over 16 to 18s n={signal['longer']}")
     lines.extend(weekly(items, now))
     return "\n".join(lines)
 
@@ -324,3 +344,48 @@ def source_bonuses(items: list[dict], now: dt.datetime | None = None) -> dict[st
             if lift >= 2:
                 bonuses[source] = round(min(.1, lift / 100), 4)
     return bonuses
+
+
+def length_signal(items, now=None):
+    """Use two closed weeks within the current 18s limit. Never shorten a cut.
+
+    This is a conservative editorial tie-break, not an effect estimate. Require
+    support at the same times of day, plus watch time and distribution guardrails.
+    Missing coverage, weak support, or contradictory evidence means no preference.
+    """
+    end = (now or dt.datetime.now(UTC)).astimezone(CAIRO).date() - dt.timedelta(days=2)
+    bands = ([], [])
+    for item, when in _mature(items, now, 24):
+        seconds = item.get("seconds")
+        creator = item.get("streamer")
+        if (not end - dt.timedelta(days=14) <= when.date() < end
+                or item.get("live") or item.get("campaign") != "general"
+                or not _number(seconds) or not 12 <= seconds <= 18
+                or not isinstance(creator, str) or not creator.strip()):
+            continue
+        tt, fb = _sample(item, "tiktok"), _sample(item, "facebook")
+        pct, watch = tt.get("completion_pct"), tt.get("avg_watch_seconds")
+        if (not _number(pct) or pct > 100 or not _number(watch)
+                or any(s.get("metric") not in VIEW_KEYS or not _number(s.get("count"))
+                       or not s["count"] for s in (tt, fb))):
+            continue
+        bands[int(seconds > 16)].append((when, creator.strip().casefold(), pct, watch, tt["count"], fb["count"]))
+
+    # A slot without comparable observations in both groups must not sway the decision.
+    by_hour = [[r[0].hour for r in group] for group in bands]
+    hours = {h for h in by_hour[0] if all(times.count(h) >= 2 for times in by_hour)}
+    short, long = [[r for r in g if r[0].hour in hours] for g in bands]
+    out = dict(active=False, brief=len(short), longer=len(long), slots=len(hours))
+    if len(hours) < 2 or any(len(g) < 8 or len({r[0].date() for r in g}) < 4
+            or len(set(r[1] for r in g)) < 3 or max(Counter(r[1] for r in g).values()) > len(g)/2
+            for g in (short, long)):
+        return out
+
+    def mid(rows, field, hour=None):
+        return median(r[field] for r in rows if hour is None or r[0].hour == hour)
+
+    supported = sum(mid(short, 2, h) >= mid(long, 2, h) + 2 for h in hours)
+    out["active"] = (supported >= 2 and mid(short, 2) >= mid(long, 2) + 2
+                     and mid(short, 3) >= mid(long, 3)
+                     and all(mid(short, k) >= mid(long, k) for k in (4, 5)))
+    return out
