@@ -467,8 +467,15 @@ def caption(item: dict, platform: str) -> str:
         base = lead + base[:1].upper() + base[1:] if base else lead.rstrip(": ")
     credit = f"🎥 {item['streamer']} on Twitch · {game}" if game else f"🎥 {item['streamer']} on Twitch"
     tags = " ".join(hashtags(item, platform))
-    # X ranks on replies far above likes, so its post carries the judge's question.
-    ask = item.get("question", "").strip() if platform == "x" else ""
+    # A separate question is useful only if it raises a real, different choice.
+    ask = (item.get("question") or "").strip() if platform == "x" else ""
+    if ask:
+        words = re.findall(r"\w+", ask.casefold())
+        if (len(ask) > 90 or not ask.endswith("?") or len(words) < 3
+                or words == re.findall(r"\w+", base.casefold())
+                or " ".join(words) in {"what do you think", "who did it better", "what are your thoughts"}
+                or re.search(r"\b(subscribe|like and follow|follow for|comment below|tag a friend)\b", ask, re.I)):
+            ask = ""
     room = (270 if platform == "x" else 2000) - len(credit) - len(tags) - len(ask) - 6
     if len(base) > room:
         base = base[: room - 1].rstrip() + "…"
@@ -486,7 +493,11 @@ def youtube_title(item: dict) -> str:
     if not title or re.search(r"\b(has a (funny|crazy|shocking) moment|then this happens|wait for it)\b", title, re.I):
         title = item.get("hook") or re.sub(r"\s*\(🎥.*$", "", item["captions"]["tiktok"]).strip()
     # People search Shorts by game: make sure the title names it.
-    named = any(w.lower() in title.lower() for w in (game, short) if w)
+    aliases = {game, short}
+    if game == "Grand Theft Auto VI":
+        aliases.update({"GTA VI", "GTAVI", "GTA6", "Grand Theft Auto 6"})
+    named = any(re.search(r"(?<!\w)" + re.escape(w) + r"(?!\w)", title, re.I)
+                for w in aliases if w)
     if game and not named and len(title) + len(short) + 3 <= 95:
         title = f"{title} | {short}"
     return title[:95]

@@ -26,7 +26,7 @@ from pathlib import Path
 
 from google import genai
 from google.genai import types
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 MODEL = "gemini-3.1-flash-lite"     # the model OpenShorts uses; override with JUDGE_MODEL in .env
@@ -118,6 +118,7 @@ class Verdict(BaseModel):
     overall: int                # 0-10
     problems: list[str]
     hook: str
+    cue_subject: str = Field(default_factory=str)
     caption: str
     youtube_title: str
     names_in_text: list[str]
@@ -184,22 +185,21 @@ Watch and listen before answering.
    seconds of YOUR chosen clip make someone stop scrolling), payoff (how strong the peak is),
    overall (would you post this).
 
-4. Text for the post. Everything must be true to what is in the clip.
-   - hook: prefer 4 to 7 plain words, maximum 9. A complete phrase true of the FIRST
-     two seconds where it appears. Name the visible risk, choice or objective with
-     familiar nouns. A short question must be answered by the cut. Avoid tournament
-     jargon, stock "Can [name]...?" formulas, "perfect play" and unsupported superlatives.
-     No spoilers, invented numbers, scanner stats, "then this happens", "wait for it",
-     clickbait or engagement bait.
-   - caption: at most 100 characters, casual, no hashtags or emojis. Add a concrete
-     detail from the cut without repeating the hook or revealing the ending.
-   - hook, caption and youtube_title never contain sexual words or slang.
-   - youtube_title: at most 70 characters, concrete stakes and the verified game. Avoid spoilers.
-   - Name a person only if their name is clearly visible on screen or clearly spoken; otherwise
-     say "he", "she", "they" or the streamer's name given above. List every name you used in
-     names_in_text.
+4. Ground all copy in the cut. No sexual words or slang.
+   - hook: 4 to 7 plain words, maximum 9. Name the risk, choice or goal visible in
+     the FIRST two seconds. Complete phrase. Answer any question in the cut.
+     No jargon, "Can [name]...?" formulas, hype, spoilers, invented numbers,
+     scanner stats, clickbait or engagement bait.
+   - caption: add one visible clue to the turning point, without repeating the hook
+     or giving away the ending. Casual, 100 characters max, no hashtags or emojis.
+   - youtube_title: concrete stakes and verified game, no spoilers, 70 characters max.
+   - Name only clearly seen or spoken names or the supplied streamer. Otherwise use
+     pronouns. List names used in names_in_text.
 
 5. what_happens: one or two plain sentences describing only what is seen and heard.
+   cue_subject: only if a specific player or object is obvious on a phone from the
+   opening frame and changes the outcome, copy its exact noun phrase from what_happens
+   ("the" plus 1 to 3 common words). No names or spoilers. Otherwise "".
    problems: anything that weakens the clip (empty list if none).
    moment_type: one of funny, clutch, fail, rage, shock, wholesome, hot_take, story, none.
 
@@ -400,6 +400,7 @@ def judge(video: Path, duration: float, *, burst: float, chat: list[tuple[float,
     except (ValueError, TypeError):
         start = end = payoff = 0.0
         placed = False
+    judged_start = start
     late = max(burst, peak if peak is not None else burst)
     if kind == "viewer clip":
         v["cut_from"] = "judge, viewer clip"
@@ -415,6 +416,8 @@ def judge(video: Path, duration: float, *, burst: float, chat: list[tuple[float,
         payoff = min(max(payoff, start), end)
         end = min(end, payoff + 4)
         start = max(start, end - MAX_SECONDS)
+    if start != judged_start:
+        v["cue_subject"] = ""  # The stated opening frame no longer matches.
     v["start"], v["end"], v["payoff_at"] = round(start, 2), round(end, 2), round(payoff, 2)
     v["hook"] = clean_hook(v.get("hook"))
     v["question"] = str(v.get("question") or "").strip()[:110]

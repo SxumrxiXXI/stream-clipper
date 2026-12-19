@@ -27,6 +27,24 @@ def reading_trial(hook: str, seconds: float, event: float, history: list[dict]) 
             "hook_seconds": duration if arm == "longer" else seconds}
 
 
+def cue_trial(detail: str, featured: bool | None, hook: str, seconds: float,
+              event: float, history: list[dict]) -> dict:
+    """Balance by featured status before slots exist. Retire each pairing in either arm."""
+    if (not detail or type(featured) is not bool or seconds != 2 or max(len(detail), len(hook)) > 40
+            or not math.isfinite(event) or event < seconds + .15):
+        return {}
+    stratum = "featured" if featured else "other"
+    previous = [i for i in history if i.get("status") not in {"failed", "skipped"}]
+    if any(detail in (i.get("cue_candidate"), i.get("hook_rendered")) for i in previous):
+        return {}
+    arms = [i.get("cue_arm") for i in previous if i.get("cue_stratum") == stratum]
+    # Reverse each balanced pair so a run of eligible clips does not mirror the
+    # alternating long/short caption rotation. Repair imbalances after skips.
+    d, s = arms.count("detail"), arms.count("stakes")
+    arm = "detail" if d < s or (d == s and d % 2 == 0) else "stakes"
+    return {"cue_arm": arm, "cue_stratum": stratum, "cue_candidate": detail}
+
+
 def complete_quote(text: str) -> bool:
     """Discard cut-off quotes whole. Trimming a fragment could change the meaning."""
     words = re.findall(r"[\w’']+", text.casefold())
