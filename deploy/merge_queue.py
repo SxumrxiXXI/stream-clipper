@@ -103,7 +103,8 @@ def merge(base: list[dict], ours: list[dict], theirs: list[dict]) -> list[dict]:
                     first = other
                 for field in ("request_id", "response", "status", "scheduled_for", "checked", "results",
                               "platforms", "expected_platforms", "delivery_total", "urls", "views",
-                              "metrics", "insights", "error"):
+                              "metrics", "insights", "stats_checked_at", "stats_attempted_at",
+                              "stats_blocked_until", "analytics_request_id", "error"):
                     if field in first:
                         item[field] = first[field]
                     else:

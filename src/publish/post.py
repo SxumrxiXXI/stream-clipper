@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import math
 import os
 import re
 import sys
@@ -562,7 +563,8 @@ def safe_cancel(api, item: dict) -> dict:
 
 def clear_cancelled_job(item: dict) -> None:
     for key in ("response", "results", "checked", "delivery_total", "platforms", "expected_platforms",
-                "error", "urls", "insights", "metrics"):
+                "error", "urls", "insights", "metrics", "stats_attempted_at", "stats_checked_at",
+                "stats_blocked_until", "analytics_request_id"):
         item.pop(key, None)
     item.update(request_id=None, status="ready", views={})
 
@@ -777,23 +779,67 @@ PLATFORMS = ("tiktok", "instagram", "youtube", "x", "facebook")
 VIEW_KEYS = ("views", "view_count", "video_views", "plays", "play_count", "impressions", "reach")
 
 
-def _rows(res) -> dict[str, dict]:
-    """Find each platform's row in a post-analytics answer, whatever its nesting."""
-    found: dict[str, dict] = {}
+def _rows(res, item: dict | None = None, profile: str | None = None) -> dict[str, dict]:
+    """Read only per-post rows. A profile snapshot in a failed row can contain millions of views."""
+    item = item or {}
+    expected = set(item.get("expected_platforms") or item.get("platforms") or [])
+    results = item.get("results") or {}
+    if not expected:
+        expected = set(results) | set(item.get("urls") or {})
 
-    def walk(o, hint=None):
-        if isinstance(o, dict):
-            plat = o.get("platform") if isinstance(o.get("platform"), str) else hint
-            if plat in PLATFORMS and ("post_metrics" in o or "post_url" in o or any(k in o for k in VIEW_KEYS)):
-                found.setdefault(plat, o)
-            for k, v in o.items():
-                walk(v, k if k in PLATFORMS else hint)
-        elif isinstance(o, list):
-            for v in o:
-                walk(v, hint)
+    def matches(block):
+        return (isinstance(block, dict) and not delivery.is_non_public(block)
+                and (not profile or block.get("profile_username", profile) == profile)
+                and delivery.matches_receipt(item, block))
 
-    walk(res)
+    rows = res
+    if isinstance(res, dict):
+        if not matches(res) or not matches(res.get("post", {})):
+            return {}
+        rows = res.get("platforms", res.get("results", res))
+    if isinstance(rows, list):
+        entries = [(r.get("platform"), r) for r in rows if isinstance(r, dict)]
+    elif isinstance(rows, dict):
+        entries = [(rows["platform"], rows)] if "platform" in rows else rows.items()
+    else:
+        return {}
+    found = {}
+    for name, row in entries:
+        if name not in PLATFORMS or (expected and name not in expected):
+            continue
+        if not matches(row) or row.get("platform", name) != name:
+            continue
+        if results and (delivery.is_non_public(results.get(name)) or results[name].get("ok") is not True):
+            continue
+        if row.get("post_metrics_error"):
+            continue
+        metrics = row.get("post_metrics", row)
+        if isinstance(metrics, dict) and (any(k in metrics for k in VIEW_KEYS)
+                                          or delivery.public_url(row.get("post_url"))):
+            found.setdefault(name, row)
     return found
+
+
+def _snapshot(res, rows: dict) -> dict:
+    """Retain the provider's identity and dates without copying the profile or other posts."""
+    root = res if isinstance(res, dict) else {}
+    clocks = ("as_of", "next_refresh_at")
+    fields = ("request_id", "profile_username", *clocks)
+    saved = {k: root[k] for k in (*fields, "success") if k in root}
+    saved["post"] = {k: v for k, v in root.get("post", {}).items() if k in fields}
+    platforms = {}
+    for name, row in rows.items():
+        kept = {k: row[k] for k in ("success", "platform_post_id", "post_metrics_source", *clocks) if k in row}
+        if url := delivery.public_url(row.get("post_url")):
+            kept["post_url"] = url
+        if "post_metrics" in row:
+            kept["post_metrics"] = row["post_metrics"]
+        else:
+            allowed = {*VIEW_KEYS, *insights.ENGAGEMENT_KEYS, "retention", "full_video_watched_rate",
+                       "completion_rate", "average_time_watched", "average_view_duration_seconds"}
+            kept["post_metrics"] = {k: v for k, v in row.items() if k in allowed}
+        platforms[name] = kept
+    return {**saved, "platforms": platforms}
 
 
 GRACE_MINUTES = 6         # how soon after its slot a post is first asked about
@@ -821,7 +867,11 @@ def check(cfg: dict, items: list[dict]) -> int:
         if late < GRACE_MINUTES:
             continue
         try:
-            res = api.get_status(i["request_id"])
+            get_job = getattr(api, "get_job_status", None)
+            lookup = get_job if delivery.job_only(i) and callable(get_job) else api.get_status
+            res = lookup(i["request_id"])
+            if isinstance(res, dict) and res.get("profile_username", cfg.get("profile")) != cfg.get("profile"):
+                res = {}
         except Exception as e:                         # a hiccup on their side is not a failed post
             print(f"{i['id']}: could not ask Upload-Post ({str(e)[:120]})")
             waiting += 1
@@ -876,20 +926,38 @@ def video_views(item: dict) -> int:
     return total
 
 
-def analytics_due(items: list[dict], now: dt.datetime) -> list[dict]:
-    """Capture young posts first. Older totals need only one daily refresh."""
-    def recent(i, field, hours):
-        try:
-            when = dt.datetime.fromisoformat(i[field])
-            return dt.timedelta(0) <= now - when < dt.timedelta(hours=hours)
-        except (KeyError, TypeError, ValueError):
-            return False
+# Leave headroom under the provider's 100 live analytics requests per 5 minutes.
+STATS_BATCH = 80
 
-    posts = [i for i in items if i.get("status") == "posted" and i.get("request_id")]
-    young = [i for i in posts if recent(i, "scheduled_for", 96)]
-    older = [i for i in posts if not recent(i, "scheduled_for", 96)
-             and not recent(i, "stats_checked_at", 24)]
-    return young + older
+
+def _timestamp(value):
+    try:
+        stamp = dt.datetime.fromisoformat(value)
+        if stamp.tzinfo is not None:
+            return stamp
+    except (TypeError, ValueError):
+        pass
+    return dt.datetime.min.replace(tzinfo=dt.timezone.utc)
+
+
+def analytics_due(items: list[dict], now: dt.datetime) -> list[dict]:
+    """Prioritize young posts, then rotate through the archive by last attempt."""
+    if any(_timestamp(i.get("stats_blocked_until")) > now for i in items):
+        return []
+    pending = []
+    budget = STATS_BATCH
+    for i in items:
+        if i.get("status") != "posted" or not i.get("request_id"):
+            continue
+        attempted = _timestamp(i.get("stats_attempted_at"))
+        if now - attempted < dt.timedelta(minutes=5):
+            budget -= 1
+            continue
+        young = dt.timedelta(0) <= now - _timestamp(i.get("scheduled_for")) < dt.timedelta(hours=96)
+        if young or now - _timestamp(i.get("stats_checked_at")) >= dt.timedelta(hours=24):
+            pending.append((not young, attempted, i))
+    pending.sort(key=lambda entry: entry[:2])
+    return [i for _, _, i in pending[:max(0, budget)]]
 
 
 def stats(cfg: dict, items: list[dict]) -> None:
@@ -900,37 +968,63 @@ def stats(cfg: dict, items: list[dict]) -> None:
     successes = 0
     due = analytics_due(items, now)
     for i in due:
+        i["stats_attempted_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
+        i.pop("stats_blocked_until", None)
         try:
-            res = api.get_post_analytics(i["request_id"])
+            res = api.get_post_analytics(i.get("analytics_request_id") or i["request_id"])
         except Exception as e:
-            print(f"{i['id']}: {str(e)[:120]}")
+            if getattr(e, "status_code", None) == 429:
+                wait = getattr(e, "retry_after", None)
+                seconds = wait if type(wait) in (int, float) and math.isfinite(wait) else 0
+                until = dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=max(300, min(seconds, 86400)))
+                i["stats_blocked_until"] = until.isoformat()
+                print(f"{i['id']}: analytics rate limit, deferring the rest of this batch")
+                break
+            print(f"{i['id']}: analytics unavailable ({type(e).__name__})")
             continue
-        (raw_dir / f"{i['id']}.json").write_text(json.dumps(res, indent=1, default=str))
-        rows = _rows(res)
-        insights.record(i, rows, now=now)
-        if any(isinstance(row, dict) and row.get("success") is not False and
-               isinstance(row.get("post_metrics", row), dict) and insights.counter(p, row.get("post_metrics", row))
-               for p, row in rows.items() if p in insights.PLATFORMS):
-            successes += 1
-            i["stats_checked_at"] = now.isoformat(timespec="seconds")
+        rows = _rows(res, i, cfg.get("profile"))
+        if not rows:
+            continue
+        before = {p: i.get("insights", {}).get(p, {}).get("latest") for p in rows}
+        observed = dt.datetime.now(dt.timezone.utc)
+        insights.record(i, rows, now=observed)
+        accepted = {}
         for platform, row in rows.items():
-            if row.get("success") is False:
+            url = delivery.public_url(row.get("post_url"))
+            if url and not delivery.public_url(i.get("urls", {}).get(platform)):
+                i.setdefault("urls", {})[platform] = url
+            latest = i.get("insights", {}).get(platform, {}).get("latest")
+            if not latest or latest is before[platform]:
+                # A stale or future sample cannot overwrite the freshest metrics.
                 continue
-            m = row.get("post_metrics") if isinstance(row.get("post_metrics"), dict) else row
-            latest = i.get("insights", {}).get(platform, {}).get("latest", {})
+            accepted[platform] = row
             if latest.get("metric") in insights.VIEW_KEYS or (platform == "x" and latest.get("metric") == "impressions"):
                 i.setdefault("views", {})[platform] = latest["count"]
-            if row.get("post_url") and not i.get("urls", {}).get(platform):
-                i.setdefault("urls", {})[platform] = row["post_url"]
-            keep = {k: v for k, v in m.items() if type(v) in (int, float)}
+            m = row.get("post_metrics", row)
+            keep = {k: v for k, v in m.items() if type(v) in (int, float) and math.isfinite(v)}
             if keep:
                 i.setdefault("metrics", {})[platform] = keep
+        if accepted:
+            path = raw_dir / f"{i['id']}.json"
+            path.write_text(json.dumps(_snapshot(res, accepted), indent=1, default=str))
+            successes += 1
+            i["stats_checked_at"] = observed.isoformat(timespec="seconds")
         print(f"{i['id']}  {video_views(i):>8,} video views  {i.get('views', {})}")
     save(items)
     summary = insights.digest(items) + "\n" + commerce.write_ledger(items, ROOT / "data")
     (ROOT / "data" / "clip_performance.txt").write_text(summary + "\n")
     if due and not successes:
         sys.exit("no usable analytics in this run")
+
+
+def _whole_count(value) -> int | None:
+    if type(value) is int and value >= 0:
+        return value
+    if type(value) is float and value >= 0 and value.is_integer():
+        return int(value)
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,20}(?:\.0+)?", value.strip()):
+        return int(value.partition(".")[0])
+    return None
 
 
 def growth(cfg: dict) -> None:
@@ -940,24 +1034,37 @@ def growth(cfg: dict) -> None:
     rows = []
     if path.exists():
         rows = [line.split(",") for line in path.read_text().splitlines()[1:] if line]
-    today = dt.date.today().isoformat()
-    rows = [r for r in rows if r[0] != today]            # one row per platform per day
+    today = dt.datetime.now(ZoneInfo(cfg["timezone"])).date().isoformat()
     res = api.get_analytics(cfg["profile"], platforms=list(cfg["platforms"]),
                             page_id=cfg.get("facebook_page_id") or None)
+    if (not isinstance(res, dict) or res.get("success", True) is not True
+            or res.get("profile_username", cfg["profile"]) != cfg["profile"]):
+        sys.exit("no matching profile analytics")
     data = res.get("analytics", res)
-    print(f"{'platform':<11} {'followers':>9} {'since yesterday':>15} {'since start':>11} {'views/reach':>11}")
+    if not isinstance(data, dict):
+        sys.exit("missing profile analytics")
+    print(f"{'platform':<11} {'followers':>9} {'since last':>15} {'since start':>11} {'views/reach':>11}")
+    updated = 0
     for plat in cfg["platforms"]:
         d = data.get(plat) or {}
-        if not isinstance(d, dict) or d.get("success") is False:
-            print(f"{plat:<11} {'no data':>9}   {str(d.get('message', ''))[:50] if isinstance(d, dict) else ''}")
+        followers = _whole_count(d.get("followers")) if isinstance(d, dict) else None
+        if followers is None or d.get("success", True) is not True:
+            print(f"{plat:<11} {'no data':>9}")
             continue
-        followers = int(d.get("followers") or 0)
-        reach = int(float(d.get("views") or d.get("reach") or d.get("impressions") or 0))
-        before = [r for r in rows if r[1] == plat]
-        day = followers - int(before[-1][2]) if before else 0
-        total = followers - int(before[0][2]) if before else 0
-        rows.append([today, plat, str(followers), str(reach)])
-        print(f"{plat:<11} {followers:>9,} {day:>+15,} {total:>+11,} {reach:>11,}")
+        reach = next((n for k in ("views", "reach", "impressions") if (n := _whole_count(d.get(k))) is not None), None)
+        current = [r for r in rows if r[:2] == [today, plat]]
+        if reach is None and current and len(current[-1]) >= 4:
+            reach = _whole_count(current[-1][3])
+        rows = [r for r in rows if r[:2] != [today, plat]]
+        before = sorted(r for r in rows if len(r) >= 3 and r[1] == plat and r[0] < today and r[2].isdigit())
+        change = f"{followers - int(before[-1][2]):+,}" if before else "–"
+        total = f"{followers - int(before[0][2]):+,}" if before else "–"
+        rows.append([today, plat, str(followers), str(reach) if reach is not None else ""])
+        shown = f"{reach:,}" if reach is not None else "–"
+        print(f"{plat:<11} {followers:>9,} {change:>15} {total:>11} {shown:>11}")
+        updated += 1
+    if not updated:
+        sys.exit("no usable follower counts")
     path.write_text("date,platform,followers,reach\n" + "\n".join(",".join(r) for r in rows) + "\n")
 
 

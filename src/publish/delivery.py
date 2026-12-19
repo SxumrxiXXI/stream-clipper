@@ -2,10 +2,14 @@
 from __future__ import annotations
 
 import datetime as dt
+import re
+from urllib.parse import urlsplit
 
 PLATFORMS = ("tiktok", "instagram", "youtube", "x", "facebook")
 SETTLED = ("ok", "partial", "failed")
 FINISHED = ("completed", "finished", "failed", "error")
+IN_FLIGHT = ("pending", "queued", "processing", "in_progress", "pending_approval", "approving")
+UNFINISHED = ("pending", "retryable")
 
 
 def has_success(item: dict) -> bool:
@@ -30,12 +34,73 @@ def _text(value, limit=200) -> str:
     return value.strip()[:limit] if isinstance(value, str) else ""
 
 
+def public_url(value) -> str:
+    """Exclude inbox notes and untrusted schemes from delivery evidence."""
+    url = _text(value, 2048)
+    if not url or any(c.isspace() or ord(c) < 32 for c in url):
+        return ""
+    try:
+        parts = urlsplit(url)
+        if parts.scheme in ("http", "https") and parts.hostname and parts.username is None:
+            return url
+    except ValueError:
+        pass
+    return ""
+
+
+def _blocked_state(row: dict) -> str:
+    status = _text(row.get("status") or row.get("state")).lower()
+    if (row.get("fallback_to_inbox") or status in ("draft", "inbox") or
+            _text(row.get("post_mode")).upper() == "MEDIA_UPLOAD" or
+            _text(row.get("platform_post_id")).startswith("v_inbox_file") or
+            "sent to inbox" in _text(row.get("post_url") or row.get("url")).lower()):
+        return "inbox"
+    if row.get("skipped") or status == "skipped":
+        return "skipped"
+    if status == "retryable":
+        return "retryable"
+    if status in ("failed", "error", "withdrawn", "expired", "rejected"):
+        return "failed"
+    if status in IN_FLIGHT or _text(row.get("message")).lower() in IN_FLIGHT:
+        return "pending"
+    return ""
+
+
+def is_non_public(row: dict) -> bool:
+    """Upload acceptance alone does not mean publication."""
+    return (not isinstance(row, dict) or row.get("ok", True) is not True or
+            row.get("success", True) is not True or bool(_blocked_state(row)))
+
+
+def job_only(item: dict) -> bool:
+    receipt = item.get("response") or {}
+    return bool(receipt.get("job_id") and not receipt.get("request_id")
+                and receipt["job_id"] == item.get("request_id"))
+
+
+def matches_receipt(item: dict, response: dict) -> bool:
+    """OpenShorts' item.job_id is unrelated to the provider's response.job_id."""
+    if not item.get("request_id"):
+        return True
+    receipt = item.get("response") or {}
+    job = receipt.get("job_id")
+    if response.get("job_id") is not None and response["job_id"] != (job or item["request_id"]):
+        return False
+    request = response.get("request_id")
+    if request is None:
+        return True
+    if job_only(item) and not item.get("analytics_request_id") and response.get("job_id") == job:
+        return isinstance(request, str) and bool(re.fullmatch(r"[A-Za-z0-9_-]{1,160}", request))
+    return request == (item.get("analytics_request_id") or item["request_id"])
+
+
 def _combine(old: dict, new: dict) -> dict:
     """A later failure, missing link or duplicate row cannot undo a success."""
     if old.get("ok") and not new.get("ok"):
         return old
     if (not new.get("ok") and new.get("state") == "pending"
-            and (old.get("state") in ("failed", "retryable") or (old.get("error") and not new.get("error")))):
+            and (old.get("state") in ("failed", "retryable", "inbox", "skipped")
+                 or (old.get("error") and not new.get("error")))):
         return old
     row = {**old, **new}
     row["url"] = (old.get("url") if old.get("ok") else None) or new.get("url") or ""
@@ -44,7 +109,7 @@ def _combine(old: dict, new: dict) -> dict:
         row["error"] = ""
         if row.get("error_code"):
             row["last_error_code"] = row.pop("error_code")
-        if old.get("confirmed_at"):
+        if old.get("confirmed_at") and row.get("confirmed_at"):
             row["confirmed_at"] = min(old["confirmed_at"], row["confirmed_at"])
     return row
 
@@ -63,9 +128,10 @@ def reconcile(item: dict, response: dict, minutes_late: float) -> tuple[str, dic
         return item["checked"], item.get("results", {})
 
     res = response if isinstance(response, dict) else {}
-    if (item.get("request_id") and res.get("request_id")
-            and res["request_id"] not in (item["request_id"], (item.get("response") or {}).get("request_id"))):
+    if not matches_receipt(item, res):
         res = {}
+    elif job_only(item) and res.get("request_id") and res["request_id"] != item["request_id"]:
+        item["analytics_request_id"] = res["request_id"]
     rows = dict(item.get("results") or {})
     expected = _expected(item)
     total = max(len(expected), _count(item.get("delivery_total")), _count(res.get("total")))
@@ -84,15 +150,41 @@ def reconcile(item: dict, response: dict, minutes_late: float) -> tuple[str, dic
         if not isinstance(raw, dict) or not isinstance(raw.get("success"), bool):
             continue
         p = _text(raw.get("platform")).lower()
-        if p not in PLATFORMS or (expected and p not in expected):
+        if p not in PLATFORMS or (expected and p not in expected) or not matches_receipt(item, raw):
             continue
         observed.add(p)
-        ok = raw["success"]
-        url = _text(raw.get("post_url") or raw.get("url"), 2048)
-        retryable = status == "retryable" or _text(raw.get("status")).lower() == "retryable"
-        row = {"ok": ok, "url": url if ok and url.startswith(("https://", "http://")) else "",
-               "state": "retryable" if retryable else "failed" if finished else "pending",
-               "error": _text(raw.get("error_message") or raw.get("error") or raw.get("message"))}
+        # A provider-owned retry may finish under a separate ID. Accept only
+        # explicit public evidence tied to this destination, never send a retry.
+        retry = raw.get("retried_in")
+        if (not raw["success"] and isinstance(retry, dict) and retry.get("success") is True
+                and retry.get("platform", p) == p and _text(retry.get("request_id"))
+                and public_url(retry.get("post_url")) and not is_non_public(retry)):
+            raw = retry
+        url = public_url(raw.get("post_url") or raw.get("url"))
+        state = _blocked_state(raw)
+        if res.get("skipped"):
+            state = "skipped"
+        if p == "tiktok" and res.get("fallback_to_inbox"):
+            state = "inbox"
+        if raw["success"] and not state and not url:
+            # TikTok's temporary publish ID can precede moderation by hours.
+            # Keep polling the original receipt instead of assuming a live post.
+            native = str(raw.get("platform_post_id") or "")
+            if p == "tiktok" and not re.fullmatch(r"[0-9]+", native):
+                state = "pending"
+            elif not finished and not native and not raw.get("published_at") and not raw.get("status"):
+                state = "pending"
+        if not state and status in ("draft", "pending_approval", "approving", "pending", "queued"):
+            state = "inbox" if status == "draft" else "pending"
+        ok = raw["success"] and not state
+        if not ok and not state:
+            state = "retryable" if status == "retryable" else "failed" if finished else "pending"
+        reason = _text(raw.get("error_message") or raw.get("error") or raw.get("message"))
+        if state == "inbox":
+            reason = "inbox or draft, no public post"
+        elif state == "skipped":
+            reason = _text(raw.get("skip_reason")) or "destination skipped"
+        row = {"ok": ok, "url": url if ok else "", "state": state, "error": reason}
         if raw.get("error_code") is not None:
             row["error_code"] = str(raw["error_code"])[:100]
         if ok and item.get("scheduled_for"):
@@ -104,7 +196,7 @@ def reconcile(item: dict, response: dict, minutes_late: float) -> tuple[str, dic
     for p, row in rows.items():
         if row.get("ok") and row.get("url"):
             item.setdefault("urls", {})[p] = row["url"]
-        elif row.get("ok") and item.get("urls", {}).get(p):
+        elif row.get("ok") and public_url(item.get("urls", {}).get(p)):
             rows[p] = {**row, "url": item["urls"][p]}
 
     # Never infer that an omitted destination failed or succeeded. A successful
@@ -112,7 +204,7 @@ def reconcile(item: dict, response: dict, minutes_late: float) -> tuple[str, dic
     good = {p for p, row in rows.items() if row.get("ok")}
     known = good | observed
     complete = (finished and known and expected.union(rows) <= known and len(known) >= total
-                and not any(r.get("state") == "retryable" for r in rows.values()))
+                and not any(r.get("state") in UNFINISHED for r in rows.values()))
     if good:
         item["status"] = "posted"
     if complete and good:
@@ -148,7 +240,7 @@ def merge_evidence(item: dict, earlier: dict, preferred: dict) -> None:
     if total:
         item["delivery_total"] = total
     complete = (_expected(item) <= rows.keys() and len(rows) >= total
-                and not any(r.get("state") in ("pending", "retryable") for r in rows.values())
+                and not any(r.get("state") in UNFINISHED for r in rows.values())
                 and any(q.get("checked") in SETTLED for q in (earlier, preferred)))
     if complete:
         item["checked"] = "ok" if len(good) == len(rows) else "partial"

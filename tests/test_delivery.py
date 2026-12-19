@@ -21,6 +21,73 @@ QUOTA = dict(platform="youtube", success=False, error_code="quota", error_messag
 
 
 class TestDelivery(unittest.TestCase):
+    def test_tiktok_inbox_and_skips_never_count_as_delivery(self):
+        for fields in (dict(fallback_to_inbox=True), dict(status="draft"),
+                       dict(platform_post_id="v_inbox_file_100"),
+                       dict(post_url="Video sent to Inbox (No Public URL)"),
+                       dict(skipped=True), dict(status="skipped")):
+            job = dict(scheduled(), platforms=["facebook", "tiktok"])
+            state, rows = delivery.reconcile(
+                job, report(FB, dict(platform="tiktok", success=True, **fields)), 7)
+            self.assertEqual(state, "partial")
+            self.assertFalse(rows["tiktok"]["ok"])
+            self.assertTrue(delivery.is_non_public(rows["tiktok"]))
+            self.assertEqual(job["urls"], {"facebook": FB["post_url"]})
+            self.assertFalse(delivery.needs_check(job))
+        job = dict(scheduled(), platforms=["tiktok"])
+        state, rows = delivery.reconcile(job, report(
+            dict(platform="tiktok", success=True), fallback_to_inbox=True), 7)
+        self.assertEqual(state, "failed")
+        self.assertEqual(rows["tiktok"]["state"], "inbox")
+        self.assertFalse(delivery.has_success(job))
+
+    def test_queued_acceptance_is_not_a_success_that_masks_failure(self):
+        for fields in (dict(message="Queued"), dict(status="processing"), dict(status="retryable")):
+            job = scheduled()
+            state, rows = delivery.reconcile(job, report(FB, dict(YT, **fields)), 7)
+            self.assertEqual(state, "wait")
+            self.assertFalse(rows["youtube"]["ok"])
+            self.assertNotIn("youtube", job["urls"])
+            self.assertTrue(delivery.needs_check(job))
+            state, rows = delivery.reconcile(job, report(QUOTA), 12)
+            self.assertEqual(state, "partial")
+            self.assertTrue(rows["facebook"]["ok"])
+
+    def test_tiktok_waits_for_moderation_without_reposting(self):
+        job = dict(scheduled(), platforms=["facebook", "tiktok"])
+        video = dict(platform="tiktok", success=True, platform_post_id="v_pub_file_42", post_url=None)
+        state, rows = delivery.reconcile(job, report(FB, video), 100)
+        self.assertEqual(state, "late")
+        self.assertEqual(rows["tiktok"]["state"], "pending")
+        self.assertTrue(delivery.needs_check(job))
+        self.assertTrue(delivery.has_success(job))
+        state, rows = delivery.reconcile(job, report(dict(video, platform_post_id="1234567890")), 162)
+        self.assertEqual(state, "ok")
+        self.assertFalse(delivery.needs_check(job))
+
+    def test_only_a_public_same_platform_retry_can_restore_a_failure(self):
+        retry = dict(success=True, request_id="retry-18", post_url="https://example.org/recovered")
+        for replacement, outcome in ((retry, "ok"), (dict(retry, platform="x"), "partial"),
+                                     (dict(retry, skipped=True), "partial"),
+                                     (dict(retry, post_url="draft"), "partial")):
+            job = scheduled()
+            state, rows = delivery.reconcile(job, report(FB, dict(QUOTA, retried_in=replacement)), 30)
+            self.assertEqual(state, outcome)
+            self.assertEqual("youtube" in job["urls"], outcome == "ok")
+
+    def test_scheduled_job_and_receipt_are_distinct_from_render_id(self):
+        job = dict(scheduled(), response={"job_id": "stub"}, job_id="renderer")
+        for receipt in (dict(job_id="renderer"), dict(request_id="foreign"),
+                        dict(job_id="stub", request_id="../unsafe")):
+            state, _ = delivery.reconcile(job, report(FB, YT, **receipt), 8)
+            self.assertEqual(state, "wait")
+            self.assertNotIn("analytics_request_id", job)
+            self.assertFalse(delivery.has_success(job))
+        state, _ = delivery.reconcile(job, report(FB, YT, job_id="stub", request_id="actual-id"), 10)
+        self.assertEqual(state, "ok")
+        self.assertEqual(job["request_id"], "stub")
+        self.assertEqual(job["analytics_request_id"], "actual-id")
+
     def test_incomplete_then_retryable_then_success(self):
         job = scheduled()
         self.assertTrue(delivery.needs_check(job))
@@ -126,6 +193,8 @@ class TestDelivery(unittest.TestCase):
         job = scheduled()
         delivery.reconcile(job, report(FB, YT, request_id="other"), 8)
         self.assertEqual(job["status"], "scheduled")
+        self.assertFalse(delivery.has_success(job))
+        delivery.reconcile(job, report(dict(FB, request_id="other"), dict(YT, job_id="other")), 9)
         self.assertFalse(delivery.has_success(job))
 
     def test_retryable_row_beats_misleading_completed_count(self):

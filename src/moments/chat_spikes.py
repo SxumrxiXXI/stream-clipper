@@ -21,6 +21,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+from bisect import bisect_left, bisect_right
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -192,6 +193,39 @@ def load_messages(path: Path) -> list[tuple[float, str, str]]:
     return msgs
 
 
+def sample_chat(msgs: list[tuple[float, str, str]], start: float, onset: float,
+                peak: float, after: float, end: float) -> list[tuple[float, str]]:
+    """Keep the setup, build, peak and aftermath in a 60-line chronological sample.
+
+    Input is the sorted replay. For viewer clips these boundaries mark the clip's
+    start, its last few seconds and its end, without inferring a chat reaction.
+    """
+    first = bisect_left(msgs, start, key=lambda msg: msg[0])
+    last = bisect_right(msgs, end, key=lambda msg: msg[0])
+    bands = [[], [], [], []]
+    for i in range(first, last):
+        t, who, text = msgs[i]
+        text = " ".join(text.split())[:90]
+        if not text or who.lower() in BOTS or text.startswith("!"):
+            continue
+        band = 0 if t < onset else 1 if t < peak else 2 if t < after else 3
+        bands[band].append((round(t, 1), text))
+
+    # Share unused places from sparse intervals among busier ones. Within a
+    # busy interval include both ends, so an early flood cannot hide the payoff.
+    remaining = 60
+    selected = [[] for _ in bands]
+    for done, idx in enumerate(sorted(range(len(bands)), key=lambda i: len(bands[i]))):
+        rows = bands[idx]
+        n = min(len(rows), remaining // (len(bands) - done))
+        remaining -= n
+        if n == len(rows):
+            selected[idx] = rows
+        else:
+            selected[idx] = [rows[j * (len(rows) - 1) // (n - 1)] for j in range(n)]
+    return [row for group in selected for row in group]
+
+
 def detect(msgs: list[tuple[float, str, str]], *, min_z: float = MIN_Z, lead: int = LEAD,
            tail: int = TAIL, top: int | None = None, since: float = 0) -> list[Spike]:
     """`since`: the chat starts this many seconds into the stream (see fetch_chat).
@@ -263,9 +297,8 @@ def detect(msgs: list[tuple[float, str, str]], *, min_z: float = MIN_Z, lead: in
             chatters=chatters, ratio=round(ratio, 1), z=round(z[peak], 1),
             hype=round(hype, 2), kind=kind, moment=max(0.0, a * BUCKET - 6),
             vote=vote, score=round(score, 1),
-            chat=[(round(t, 1), text[:90]) for t, who, text in msgs
-                  if a * BUCKET - 20 <= t <= peak * BUCKET + BUCKET + 10
-                  and who.lower() not in BOTS and not text.startswith("!")][:60],
+            chat=sample_chat(msgs, a * BUCKET - 20, a * BUCKET, peak * BUCKET,
+                             peak * BUCKET + BUCKET, peak * BUCKET + BUCKET + 10),
             sample=[m[:80] for m in texts[peak][:5]],
         ))
     spikes.sort(key=lambda s: s.score, reverse=True)

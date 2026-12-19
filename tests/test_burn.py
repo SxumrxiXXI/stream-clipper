@@ -52,3 +52,43 @@ class Burn(unittest.TestCase):
                 self.assertLess(max(data[720*3*600:720*3*750]), 25)
                 self.assertGreater(max(data[720*3*850:720*3*1080]), 180)
                 self.assertGreater(max(data[:720*3*430:3] if sec == 1 else data[1:720*3*430:3]), 180)
+
+    def test_hook_reading_time_from_encoded_frames(self):
+        run = subprocess.run
+        if not shutil.which("ffmpeg") or " ass " not in run(
+                ["ffmpeg", "-hide_banner", "-filters"], capture_output=True, text=True).stdout:
+            self.skipTest("FFmpeg libass required and checked on the GitHub runner")
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            out = root / "output" / "test"
+            out.mkdir(parents=True)
+            (root / "fonts").mkdir()
+            run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=black:s=720x1280:d=5:r=12",
+                 "-c:v", "libx264", "-preset", "ultrafast", str(out / "source.mp4")], check=True)
+
+            def local(cmd, **kwargs):
+                if cmd[0] == "ffprobe":
+                    return run(cmd, **kwargs)
+                self.assertEqual(cmd[:6], ["docker", "compose", "exec", "-T", "backend", "ffmpeg"])
+                return run([a.replace("/app/", str(root)+"/") for a in cmd[5:]], **kwargs)
+
+            history = []
+            for arm in ("longer", "standard"):
+                edit = {}
+                with patch.object(clip, "OPENSHORTS_DIR", root), patch.object(
+                        clip.subprocess, "run", side_effect=local), patch.object(
+                        clip, "caption_chunks", return_value=[(0, 4, "Final shot")]):
+                    url = clip.draw_text("test", "/videos/test/source.mp4", parts=[[0, 5]], aspect=16/9,
+                                         camp={"render":{"captions":{}}}, payoff=4, edit=edit,
+                                         hook="One last shot with the keeper out of position",
+                                         reading_history=history)
+                self.assertEqual(edit["reading_arm"], arm)
+                history.append(edit)
+                for at in (1, 2.08, 3.5):
+                    image = run(["ffmpeg", "-v", "error", "-ss", str(at), "-i", str(out / Path(url).name),
+                                 "-frames:v", "1", "-pix_fmt", "gray", "-f", "rawvideo", "-"],
+                                capture_output=True, check=True).stdout
+                    self.assertEqual(len(image), 720*1280)
+                    self.assertEqual(max(image[:720*428]) > 160, at == 1 or (arm == "longer" and at == 2.08))
+                    self.assertLess(max(image[720*460:720*815]), 30)
+                    self.assertGreater(max(image[720*850:720*1080]), 160)

@@ -165,7 +165,13 @@ def overlap(a0: float, a1: float, b0: float, b1: float) -> bool:
     return a0 < b1 and b0 < a1
 
 
-def moments_for_vod(vod: dict, viewer_clips: list[dict], per_vod: int) -> list[dict]:
+def viewer_views_ok(views: int, rules: dict) -> bool:
+    ceiling = rules.get("viewer_clip_max_views", 0)
+    return views >= rules.get("viewer_clip_min_views", 0) and (not ceiling or views < ceiling)
+
+
+def moments_for_vod(vod: dict, viewer_clips: list[dict], per_vod: int, rules: dict | None = None) -> list[dict]:
+    rules = rules or {}
     since = vod.get("scan_from", 0)    # a marathon stream: only its last hours of chat
     try:
         msgs = chat_spikes.load_messages(chat_spikes.fetch_chat(vod["url"], since))
@@ -178,13 +184,13 @@ def moments_for_vod(vod: dict, viewer_clips: list[dict], per_vod: int) -> list[d
     # page can state. Not claimed when only part of the stream's chat was read.
     most = max((s.chatters for s in every), default=0) if not since else 0
     mine = [c for c in viewer_clips if c["vod_id"] == vod["id"]]
-    out, used = [], set()
+    by_chat, by_view, used = [], [], set()
     for s in spikes:
         hits = [i for i, c in enumerate(mine)
                 if overlap(s.start, s.end, c["offset"], c["offset"] + c["seconds"])]
         used.update(hits)
         views = sum(mine[i]["views"] for i in hits)
-        out.append({
+        by_chat.append({
             "start": s.start, "end": s.end, "peak": s.peak, "burst_start": s.burst_start,
             "kind": s.kind, "chatters": s.chatters, "chat_ratio": s.ratio,
             "stream_peak": bool(most) and s.chatters == most,
@@ -195,30 +201,40 @@ def moments_for_vod(vod: dict, viewer_clips: list[dict], per_vod: int) -> list[d
             "score": round(s.score * (1 + math.log10(1 + views) / 2), 1),
             "why": f"chat {s.kind}" + (" + viewers clipped it" if hits else ""),
         })
-    for i, c in enumerate(mine):   # viewers clipped it but chat stayed calm
-        if i not in used:
-            near = [(round(t, 1), text[:90]) for t, who, text in msgs
-                    if c["offset"] - 5 <= t <= c["offset"] + c["seconds"] + 15][:60]
-            out.append({
-                "start": max(0.0, c["offset"] - 10), "end": c["offset"] + c["seconds"] + 10,
-                "peak": c["offset"] + c["seconds"],
-                # A viewer hits "clip" just after the moment, so it sits near the clip's end.
-                "burst_start": c["offset"] + max(0.0, c["seconds"] - 6),
-                "kind": "viewer clip", "chatters": 0, "chat_ratio": 0, "viewer_clips": 1,
-                "viewer_clip_views": c["views"], "sample": [c["title"]], "chat": near,
-                "clips": [[c["offset"], c["title"], c["views"]]],
-                "score": round(10 * math.log10(1 + c["views"]), 1), "why": "viewers clipped it",
-            })
-    for m in out:
-        # A missing replay or an older moment outside the downloaded window
-        # cannot tell us whether chat was quiet.
-        m["chat_available"] = bool(msgs) and m["burst_start"] >= since
-    # The strongest chat moments, plus the most-viewed clips viewers made while
-    # chat stayed calm. Those score low on the chat scale, so without their own
-    # places they would always be cut here and never be looked at.
-    by_chat = sorted((m for m in out if m["chatters"]), key=lambda m: m["score"], reverse=True)[:per_vod]
-    by_view = sorted((m for m in out if not m["chatters"]), key=lambda m: m["viewer_clip_views"], reverse=True)[:3]
-    return sorted(by_chat + by_view, key=lambda m: m["score"], reverse=True)
+    # Apply the ceiling before taking three places. A lower-view copy of the
+    # same event must not slip through just because the largest copy was excluded.
+    unmatched = sorted((c for i, c in enumerate(mine) if i not in used),
+                       key=lambda c: c["views"], reverse=True)
+    seen = []
+    for c in unmatched:
+        offset, finish = c["offset"], c["offset"] + c["seconds"]
+        start, end = max(0.0, offset - 10), finish + 10
+        if any(overlap(start, end, a - 30, b + 30) for a, b in seen):
+            continue
+        seen.append((start, end))
+        marker = max(offset, finish - 6)
+        if (not viewer_views_ok(c["views"], rules) or marker < vod.get("moments_from", 0)
+                or any(w in c["title"].lower() for w in rules.get("skip_title_words", []))):
+            continue
+        by_view.append({
+            "start": start, "end": end, "peak": finish,
+            "burst_start": marker,  # search hint only, no chat spike was matched
+            "kind": "viewer clip", "chatters": 0, "chat_ratio": 0, "viewer_clips": 1,
+            "viewer_clip_views": c["views"], "sample": [c["title"]],
+            "chat": chat_spikes.sample_chat(msgs, offset - 5, offset, marker, finish, finish + 15),
+            "clips": [[offset, c["title"], c["views"]]],
+            "score": round(10 * math.log10(1 + c["views"]), 1), "why": "viewers clipped it",
+        })
+        if len(by_view) == 3:
+            break
+    # Preserve a separate shortlist for viewer clips without a matched burst.
+    picks = sorted(by_chat, key=lambda m: m["score"], reverse=True)[:per_vod] + by_view
+    for m in picks:
+        # A missing replay or a moment outside the downloaded window cannot
+        # tell us whether chat was quiet.
+        m["chat_available"] = bool(m["chatters"]) or (
+            bool(msgs) and max(since, msgs[0][0]) <= m["burst_start"] <= msgs[-1][0])
+    return sorted(picks, key=lambda m: m["score"], reverse=True)
 
 
 def load_rules() -> dict:
@@ -298,7 +314,7 @@ def find_moments(streamers: list[dict], a, rules: dict, tw: Twitch | None) -> li
             here = [c for c in clips if c["vod_id"] == v["id"] and c.get("game_id")]
             names = tw.game_names([c["game_id"] for c in here]) if tw and here else {}
             born = started_at(v)
-            for m in moments_for_vod(v, clips, a.per_vod):
+            for m in moments_for_vod(v, clips, a.per_vod, rules):
                 if m["burst_start"] < v.get("moments_from", 0):
                     continue
                 near = min(here, key=lambda c: abs(c["offset"] - m["burst_start"]), default=None)
@@ -420,11 +436,9 @@ def make_clips(found: list[dict], rules: dict, a) -> int:
     # posted the moment first). viewer_clip_max_views (0 = no ceiling) is a trial
     # from 13 Dec; see private/PLAN_2026-12-13.md.
     every = rules["viewer_clip_every"]
-    ceiling = rules.get("viewer_clip_max_views", 0)
     by_chat = [m for m in candidates if m.get("chatters")]
     by_view = sorted((m for m in candidates if not m.get("chatters")
-                      and m.get("viewer_clip_views", 0) >= rules["viewer_clip_min_views"]
-                      and not (ceiling and m.get("viewer_clip_views", 0) >= ceiling)),
+                      and viewer_views_ok(m.get("viewer_clip_views", 0), rules)),
                      key=lambda m: -m["viewer_clip_views"])
     if every > 1:
         candidates = []
@@ -583,28 +597,30 @@ def make_clips(found: list[dict], rules: dict, a) -> int:
     made, per, tournament, ours_made, others_made = 0, defaultdict(int), 0, 0, 0
     made_at: list[tuple[str, float]] = []      # (stream, seconds in) of today's clips
     tried: set[int] = set()
+
+    def can_take(idx: int, m: dict) -> bool:
+        if idx in tried or per[m["streamer"]] >= rules["max_per_streamer"]:
+            return False
+        if any(u == m["vod_url"] and abs(t - m["burst_start"]) < rules["same_stream_gap"] for u, t in made_at):
+            return False
+        feed = any(w in m["streamer"].lower() for w in rules["tournament_words"])
+        if feed and tournament >= rules["max_tournament_clips"]:
+            return False
+        if rules.get("only_featured") and not confirmed(m):
+            return False
+        return float(m["verdict"]["rank"]) >= float(rules.get("min_rank", 0))
+
     while made < want:
         # The best candidate not yet tried that the day's limits still allow. It is
         # looked for from the top each time, so when a clip fails to come out, a
         # candidate passed over earlier gets its chance back.
         pick = None
         for idx, (m, spec) in enumerate(order):
-            if idx in tried or per[m["streamer"]] >= rules["max_per_streamer"]:
+            if not can_take(idx, m):
                 continue
-            # Two clips a few minutes apart in one stream are two cuts of one event.
-            if any(u == m["vod_url"] and abs(t - m["burst_start"]) < rules["same_stream_gap"] for u, t in made_at):
-                continue
-            feed = any(w in m["streamer"].lower() for w in rules["tournament_words"])
-            if feed and tournament >= rules["max_tournament_clips"]:
-                continue                       # enough from tournament broadcasts today
-            if rules.get("only_featured") and not confirmed(m):
-                continue
-            if float(m["verdict"]["rank"]) < float(rules.get("min_rank", 0)):
-                continue                       # passed, but not strong enough to post unasked
             if focus and not confirmed(m):
-                # Leave room for the featured clips still to come.
-                still = sum(1 for j, (x, _) in enumerate(order) if j not in tried and confirmed(x)
-                            and per[x["streamer"]] < rules["max_per_streamer"])
+                # Reserve only for a featured clip that can still be selected.
+                still = sum(1 for j, (x, _) in enumerate(order) if confirmed(x) and can_take(j, x))
                 if others_made >= want - min(target, ours_made + still):
                     continue
             pick = idx
@@ -652,6 +668,18 @@ def make_clips(found: list[dict], rules: dict, a) -> int:
 AUTO_LIST = ROOT / "config" / "watchlist.auto.yaml"
 
 
+def watchlist_slice(ranked: list[dict], count: int, featured: str, phase: str) -> list[dict]:
+    """Apply the existing featured allocation to the size we actually save."""
+    if not featured:
+        return ranked[:count]
+    target = count * 4 // 5 if phase == "all" else count // 2
+    ours = [p for p in ranked if p["clip_views"] >= 300 and
+            featured in {g.lower() for g in p["games"]}][:target]
+    ids = {p["id"] for p in ours}
+    rest = [p for p in ranked if p["id"] not in ids][:count - len(ours)]
+    return sorted(ours + rest, key=lambda p: -p["score"])
+
+
 def discover(a, tw: Twitch | None = None) -> list[dict]:
     """Find streamers from engagement, no names needed.
 
@@ -661,6 +689,7 @@ def discover(a, tw: Twitch | None = None) -> list[dict]:
     are being clipped. --add N puts the top N on the automatic watchlist.
     """
     tw = tw or twitch_client(required=True)
+    fg, phase = "", "off"
     if a.game:
         games = []
         for name in a.game:
@@ -672,9 +701,9 @@ def discover(a, tw: Twitch | None = None) -> list[dict]:
         skip = {x.strip().lower() for x in (a.skip or "").split(",") if x.strip()}
         games = [g for g in tw.top_games(a.games * 2) if g["name"].lower() not in skip][: a.games]
         # A game the owner wants featured is always covered, however it ranks today.
-        want_game = featured_today(yaml.safe_load((ROOT / "config" / "posting.yaml").read_text()) or {})[0]
-        if want_game and want_game not in {g["name"].lower() for g in games}:
-            g = tw.game(want_game)
+        fg, _, phase = featured_today(yaml.safe_load((ROOT / "config" / "posting.yaml").read_text()) or {})
+        if fg and fg not in {g["name"].lower() for g in games}:
+            g = tw.game(fg)
             if g:
                 games.append(g)
 
@@ -706,17 +735,7 @@ def discover(a, tw: Twitch | None = None) -> list[dict]:
     for p in people.values():
         p["score"] = round(p["clip_views"] * (1 + math.log2(p["clips"])) / 1000, 1)
     ranked = sorted(people.values(), key=lambda p: -p["score"])
-    if not a.game:
-        # Half the watchlist goes to the featured game's streamers, best first; the
-        # rest to the best of everything else.
-        fg, _, phase = featured_today(yaml.safe_load((ROOT / "config" / "posting.yaml").read_text()) or {})
-        if fg:
-            n = max(a.top, a.add)
-            # ...but only streamers whose clips are actually being watched: before the
-            # game is out its category is full of channels with a handful of views.
-            ours = [p for p in ranked if fg in {x.lower() for x in p["games"]} and p["clip_views"] >= 300][: n * 4 // 5 if phase == "all" else n // 2]
-            ranked = sorted(ours + [p for p in ranked if p not in ours][: n - len(ours)], key=lambda p: -p["score"])
-    ranked = ranked[: max(a.top, a.add)]
+    ranked = watchlist_slice(ranked, max(a.top, a.add), fg, phase)
     logins = tw.logins([p["id"] for p in ranked])
     print(f"\n{'#':>2}  {'streamer':<22} {'clips':>5} {'clip views':>11} {'live now':>9} {'score':>8}  categories")
     for i, p in enumerate(ranked[: a.top], 1):
@@ -726,12 +745,14 @@ def discover(a, tw: Twitch | None = None) -> list[dict]:
               f"{', '.join(sorted(p['games']))[:40]}")
 
     if a.add:
+        pool = [p for p in ranked if logins.get(p["id"])]
+        selected = watchlist_slice(pool, a.add, fg, phase)
         picked = [{"name": p["name"], "twitch": logins.get(p["id"], ""), "status": "watching",
                    "credit": "@" + logins.get(p["id"], p["name"]),
                    "games": sorted(p["games"]),
                    "found": f"{dt.date.today()}: {p['clips']} clips, {p['clip_views']:,} clip views in "
                             f"{', '.join(sorted(p['games']))}"}
-                  for p in ranked[: a.add] if logins.get(p["id"])]
+                  for p in selected]
         AUTO_LIST.write_text(
             "# Written by `scan.py discover --add`. Rewritten on every run.\n"
             "# To keep a streamer, or to mark one asked / approved / declined, copy the\n"

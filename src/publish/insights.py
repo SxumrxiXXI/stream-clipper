@@ -44,10 +44,13 @@ def counter(platform: str, metrics: dict) -> tuple[str, int] | None:
     return None
 
 
-def _engagement(platform, metrics, sample):
+def _engagement(platform, metrics, sample, payoff=None):
     for key in ENGAGEMENT_KEYS:
         if _number(metrics.get(key)):
             sample[key] = metrics[key]
+    alternate = {"tiktok": "average_time_watched", "youtube": "average_view_duration_seconds"}.get(platform)
+    if alternate and "avg_watch_seconds" not in sample and _number(metrics.get(alternate)):
+        sample["avg_watch_seconds"] = metrics[alternate]
     if platform != "tiktok" or not sample["count"]:
         return
     # Upload-Post normalizes completion_rate to percent. The raw rate and
@@ -59,12 +62,23 @@ def _engagement(platform, metrics, sample):
     elif _number(fraction) and fraction <= 1:
         sample["completion_pct"] = round(fraction * 100, 4)
     if isinstance(metrics.get("retention"), list):
+        # Measure at the first whole second on or after the estimated event.
+        # Do not interpolate gaps or use the final retention point as a proxy.
+        marker = math.ceil(payoff) if _number(payoff) and 0 < payoff <= 30 else None
+        seconds = {str(n) for n in (1, 2, 3, 5, 10, marker) if n}
         for point in metrics["retention"]:
-            if isinstance(point, dict) and point.get("second") in ("3", 3):
-                rate = point.get("percentage")
-                if _number(rate) and rate <= 1:
-                    sample["hold_3s_pct"] = round(rate * 100, 4)
-                    break
+            if not isinstance(point, dict):
+                continue
+            second = str(point.get("second"))
+            rate = point.get("percentage")
+            if second not in seconds or not _number(rate) or rate > 1:
+                continue
+            pct = round(rate * 100, 4)
+            if second in {"1", "2", "3", "5", "10"}:
+                sample.setdefault(f"hold_{second}s_pct", pct)
+            if marker and second == str(marker):
+                sample.setdefault("hold_payoff_pct", pct)
+                sample["payoff_second"] = marker
 
 
 def record(item: dict, rows: dict, now: dt.datetime | None = None) -> None:
@@ -85,7 +99,7 @@ def record(item: dict, rows: dict, now: dt.datetime | None = None) -> None:
         key, n = value
         sample = {"metric": key, "count": n, "as_of": when.isoformat() if when else None,
                   "age_hours": round(age, 5) if age is not None else None}
-        _engagement(platform, metrics, sample)
+        _engagement(platform, metrics, sample, item.get("payoff_s"))
         store = item.setdefault("insights", {}).setdefault(platform, {})
         latest = _time(store.get("latest", {}).get("as_of"))
         if not latest or (when and when >= latest):
@@ -167,15 +181,51 @@ def _sample(item, platform, label="24h"):
 
 def _summary(samples):
     out = []
-    for key, name in (("hold_3s_pct", "3s"), ("completion_pct", "finished")):
+    for key, name in (("hold_3s_pct", "3s"), ("completion_pct", "finished"),
+                      ("hold_1s_pct", "1s"), ("hold_2s_pct", "2s"), ("hold_5s_pct", "5s"),
+                      ("hold_10s_pct", "10s"), ("hold_payoff_pct", "at event")):
         values = [s[key] for s in samples if key in s]
         if values:
             out.append(f"{name} {median(values):g}% (n={len(values)})")
-    shared = [s for s in samples if "shares" in s and s["count"]]
-    if shared:
-        rate = 1000 * sum(s["shares"] for s in shared) / sum(s["count"] for s in shared)
-        out.append(f"shares/1k {rate:.2f} (n={len(shared)})")
+    watched = [s["avg_watch_seconds"] for s in samples if "avg_watch_seconds" in s and s["count"]]
+    if watched:
+        out.append(f"watch {median(watched):.2f}s (n={len(watched)})")
+    for key, label in (("shares", "shares"), ("new_followers", "follows"), ("subscribers_gained", "subs")):
+        matched = [s for s in samples if key in s and s["count"] and s.get("metric") in VIEW_KEYS]
+        if matched:
+            rate = 1000 * sum(s[key] for s in matched) / sum(s["count"] for s in matched)
+            out.append(f"{label}/1k {rate:.2f} (n={len(matched)})")
     return "  ".join(out)
+
+
+def weekly(items, now):
+    """Two full Cairo weeks, aligned by time since scheduled slot, organic only."""
+    end = (now or dt.datetime.now(UTC)).astimezone(CAIRO).date() - dt.timedelta(days=2)
+    rows = [(i, when.date()) for i, when in _mature(items, now, 24)
+            if not i.get("live") and i.get("campaign") == "general"]
+    lines = ["Organic clips · first reading at 24–48h, by posting date in Egypt",
+             "View thresholds describe reach only. No campaign approval or earnings implied."]
+    for offset in (7, 0):
+        stop = end - dt.timedelta(days=offset)
+        start = stop - dt.timedelta(days=7)
+        clips = [i for i, day in rows if start <= day < stop]
+        lines.append(f"{start} to {stop - dt.timedelta(days=1)} · {len(clips)} {'clip' if len(clips) == 1 else 'clips'}")
+        for p in PLATFORMS:
+            if p == "x":
+                continue
+            eligible = [i for i in clips if p in i.get("insights", {}) or i.get("urls", {}).get(p)
+                        or i.get("results", {}).get(p, {}).get("ok")]
+            if not eligible:
+                continue
+            samples = [s for i in eligible if (s := _sample(i, p)) and s.get("metric") in VIEW_KEYS]
+            counts = [s["count"] for s in samples]
+            row = f"  {p} {len(counts)}/{len(eligible)}"
+            if counts:
+                floors = "  ".join(f"{n:,}+ {sum(v >= n for v in counts)}/{len(counts)}"
+                                   for n in (2000, 2500, 10000))
+                row += f"  median {median(counts):g} views  {floors}  {_summary(samples)}"
+            lines.append(row.rstrip())
+    return lines
 
 
 def digest(items: list[dict], now: dt.datetime | None = None) -> str:
@@ -228,6 +278,15 @@ def digest(items: list[dict], now: dt.datetime | None = None) -> str:
                 typical = f"{median(values):g}" if values else "unavailable"
                 fields.append(f"{label} {typical} (n={len(values)})")
             lines.append("  " + "  ".join(fields))
+    reading = [i for i in closed if i.get("reading_arm") in ("standard", "longer")]
+    if reading:
+        lines.append("Hook reading time · TikTok at 24–48h. Compare within each line length.")
+        for band in sorted({i["reading_band"] for i in reading if i.get("reading_band")}):
+            for arm in ("standard", "longer"):
+                arm_rows = [i for i in reading if i.get("reading_band") == band and i["reading_arm"] == arm]
+                samples = [s for i in arm_rows if (s := _sample(i, "tiktok"))]
+                lines.append(f"  {band} chars {arm} {len(samples)}/{len(arm_rows)}  {_summary(samples)}".rstrip())
+    lines.extend(weekly(items, now))
     return "\n".join(lines)
 
 

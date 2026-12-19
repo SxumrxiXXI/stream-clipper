@@ -7,6 +7,26 @@ import sys
 from statistics import median
 
 
+def reading_trial(hook: str, seconds: float, event: float, history: list[dict]) -> dict:
+    """Compare two seconds with time for 20 characters/s and the existing fade.
+
+    Use distinct eligible clips. Never move a cut, change the line, or let a
+    longer title cover the payoff. Alternate within similar line lengths.
+    """
+    size = len(hook)
+    if seconds != 2 or not 40 < size <= 62 or not math.isfinite(event):
+        return {}
+    duration = round(size / 20 + .15, 2)
+    if duration + .15 > event:
+        return {}
+    band = "41-50" if size <= 50 else "51-62"
+    arms = [i.get("reading_arm") for i in history if i.get("reading_band") == band
+            and i.get("status") not in {"failed", "skipped"}]
+    arm = "longer" if arms.count("longer") <= arms.count("standard") else "standard"
+    return {"reading_arm": arm, "reading_band": band, "hook_chars": size,
+            "hook_seconds": duration if arm == "longer" else seconds}
+
+
 def complete_quote(text: str) -> bool:
     """Discard cut-off quotes whole. Trimming a fragment could change the meaning."""
     words = re.findall(r"[\w’']+", text.casefold())

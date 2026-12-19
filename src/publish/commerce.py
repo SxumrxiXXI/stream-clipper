@@ -8,6 +8,22 @@ from pathlib import Path
 
 import yaml
 
+if __package__:
+    from . import delivery
+else:
+    import delivery
+
+
+def _confirmed(item: dict, platform: str) -> bool:
+    targets = item.get("expected_platforms") or item.get("platforms")
+    if platform not in delivery.PLATFORMS or targets and platform not in targets:
+        return False
+    result = item.get("results", {}).get(platform)
+    if result is not None:
+        return isinstance(result, dict) and result.get("ok") is True and not delivery.is_non_public(result)
+    # Before per-destination receipts, the queue stored only the public link.
+    return bool(delivery.public_url(item.get("urls", {}).get(platform)))
+
 
 def check_organic(cfg: dict, item: dict, config_dir: Path) -> None:
     """Organic posting approval does not authorize paid work or other campaigns."""
@@ -46,7 +62,7 @@ def write_ledger(items: list[dict], directory: Path) -> str:
     """
     delivered = {(i["id"], p): i for i in items if i["status"] == "posted"
                  for p in sorted(set(i.get("urls", {})) | set(i.get("results", {})))
-                 if i.get("urls", {}).get(p) or i.get("results", {}).get(p, {}).get("ok")}
+                 if _confirmed(i, p)}
     path = directory / "settlements.jsonl"
     totals, seen = {}, set()
     invalid = 0

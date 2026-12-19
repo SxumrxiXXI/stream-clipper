@@ -486,7 +486,7 @@ def judge_moment(window: Path, moment: dict, args) -> dict | None:
             peak=float(moment.get("peak") or moment["burst_start"]) - ws,
             chat=[(t - ws, text) for t, text in moment.get("chat") or []],
             streamer=args.streamer, game=args.game, title=moment.get("vod_title", ""),
-            kind=moment.get("kind", ""),
+            kind=moment.get("kind", ""), chat_available=moment.get("chat_available"),
             viewer_clips=[(o - ws, title, views) for o, title, views in moment.get("clips") or []])
     except Exception as e:
         log(f"judge unavailable ({type(e).__name__}); skipping this candidate")
@@ -707,7 +707,8 @@ def reaction_detail(video: str, box: tuple, width: int, top: int, begin: float, 
 
 def draw_text(job_id: str, video_url: str, *, parts: list[list[float]], aspect: float, camp: dict,
               hook: str = "", before: str = "", after: str = "", payoff: float = 0.0,
-              reaction_box: list | None = None, edit: dict | None = None) -> str:
+              reaction_box: list | None = None, edit: dict | None = None,
+              reading_history: list[dict] | None = None) -> str:
     """Burn everything we print onto a clip in the landscape layout, in one pass,
     and return the new video URL.
 
@@ -749,10 +750,16 @@ def draw_text(job_id: str, video_url: str, *, parts: list[list[float]], aspect: 
         events.append(f"Dialogue: 1,{ass_time(a)},{ass_time(min(b, total))},Cap,,0,0,0,,{esc(text)}")
     if not events:
         log("no speech in this cut: keeping the clip without captions")
+    event_time = payoff
     payoff = min(max(payoff + 0.3, 2.5), max(2.5, total - 2.5))
+    reading = {}
     seconds = 0.0
     if hook and not before and (r.get("hook") or {}).get("enabled", True):
         seconds = float((r.get("hook") or {}).get("duration_seconds", 2))
+        if (reading_history is not None and edit is not None and not reaction_box
+                and not edit.get("setup_eligible") and not edit.get("opening_eligible")):
+            reading = editorial.reading_trial(esc(hook), seconds, min(event_time, total), reading_history)
+            seconds = reading.get("hook_seconds", seconds)
         events.append(f"Dialogue: 0,{ass_time(0)},{ass_time(seconds)},Line,,0,0,0,,{{\\fad(0,150)}}{esc(hook)}")
     if before:
         events.append(f"Dialogue: 0,{ass_time(0)},{ass_time(payoff)},Line,,0,0,0,,{{\\fad(120,120)}}{esc(before)}")
@@ -798,6 +805,8 @@ def draw_text(job_id: str, video_url: str, *, parts: list[list[float]], aspect: 
     sub.unlink(missing_ok=True)
     if res.returncode != 0:
         die(f"could not draw the text on the clip: {res.stderr.strip()[-300:]}")
+    if edit is not None and reading:
+        edit.update(reading)
     if edit is not None and edit.get("setup_eligible") and before:
         # Only a successful burn counts as exposure. Keep the text as rendered,
         # separately from the candidate hook stored for caption generation.
@@ -1276,7 +1285,7 @@ def main() -> None:
                 hook="" if fmt == "context" else hook, before=ctx_before, after=ctx_after,
                 payoff=clip_time(verdict["payoff_at"], mine) if verdict else 0.0,
                 reaction_box=verdict.get("reaction_box") if verdict and verdict.get("picture") == "game" else None,
-                edit=opening)
+                edit=opening, reading_history=history if verdict and enabled and args.campaign == "general" else None)
             if fmt != "classic":
                 log(f"       before: {ctx_before or '(the hook)'}  |  after: {ctx_after or '-'}")
         elif fmt != "classic":
