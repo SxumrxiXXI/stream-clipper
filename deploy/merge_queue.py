@@ -94,6 +94,14 @@ def merge(base: list[dict], ours: list[dict], theirs: list[dict]) -> list[dict]:
             item = {k: v for k, v in both.items() if k in first or v is not None}
             if first.get("request_id") and first["request_id"] == other.get("request_id"):
                 merge_evidence(item, other, first)
+                native = item.get("youtube_release")
+                if native:
+                    for side in (first, other):
+                        yr = side.get("youtube_release") or {}
+                        if yr.get("request_id") == native.get("request_id") and yr.get("video_id"):
+                            item["youtube_release"] = {**native, "video_id": yr["video_id"]}
+                            item["youtube_release"].pop("candidate_id", None)
+                            break
                 _merge_analytics(item, first, other)
             elif first.get("request_id") != other.get("request_id"):
                 # A replacement job must never inherit destinations from the old one.
@@ -104,7 +112,7 @@ def merge(base: list[dict], ours: list[dict], theirs: list[dict]) -> list[dict]:
                 for field in ("request_id", "response", "status", "scheduled_for", "checked", "results",
                               "platforms", "expected_platforms", "delivery_total", "urls", "views",
                               "metrics", "insights", "stats_checked_at", "stats_attempted_at",
-                              "stats_blocked_until", "analytics_request_id", "error"):
+                              "stats_blocked_until", "analytics_request_id", "youtube_release", "social_checked", "error"):
                     if field in first:
                         item[field] = first[field]
                     else:

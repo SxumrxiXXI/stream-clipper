@@ -44,6 +44,7 @@ class OfflineRehearsal(TestCase):
                         slots=["03:00", "18:00", "22:00"], clips_per_day=3,
                         platforms=["tiktok", "instagram", "youtube", "x", "facebook"],
                         once_a_day={"youtube": "03:00", "x": "03:00"},
+                        youtube_early=dict(profile="offline", channel_id="UC" + "a"*22, handle="artist"),
                         paused={"instagram": "2000-01-01"}, review_required=["instagram"],
                         skip_channels=["excluded"], profile="offline", facebook_page_id="fixture")
         (config / "posting.yaml").write_text(json.dumps(settings))
@@ -94,6 +95,7 @@ class OfflineRehearsal(TestCase):
         self.assertIn("placed 0 clips", cli("plan"))
         self.assertEqual(queue.read_bytes(), snapshot)
         preview = cli("send", "--yes", "--verbose")
+        self.assertEqual(preview.count("YouTube private upload for native release"), 1)
         sent = re.findall(r"^would send\s+(c\d+)\s+.*?\s+->\s+(.+)$", preview, re.M)
         self.assertCountEqual([cid for cid, _ in sent], slots.keys())
         for cid, targets in sent:

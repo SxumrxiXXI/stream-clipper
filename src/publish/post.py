@@ -28,9 +28,9 @@ from zoneinfo import ZoneInfo
 import yaml
 
 if __package__:
-    from . import commerce, delivery, insights
+    from . import commerce, delivery, insights, youtube_release
 else:
-    import commerce, delivery, insights
+    import commerce, delivery, insights, youtube_release
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 QUEUE = ROOT / "data" / "queue.json"
@@ -228,7 +228,7 @@ def plan_fresh(cfg: dict, items: list[dict], now: dt.datetime) -> tuple[list[dic
     times = sorted(dt.time.fromisoformat(x) for x in cfg["slots"])
     # Existing ready jobs or confirmed deliveries must never be displaced on a retry.
     protected = {dt.datetime.fromisoformat(i["scheduled_for"]) for i in items if i.get("scheduled_for")
-                 and (i["status"] == "ready" or delivery.has_success(i) or i.get("live"))}
+                 and (i["status"] == "ready" or delivery.has_success(i) or i.get("live") or i.get("youtube_release"))}
     slots, day = [], now.date()
     while len(slots) < len(times) * 12:
         slots += [w for w in (dt.datetime.combine(day, t, tz) for t in times) if w >= soon and w not in protected]
@@ -240,7 +240,7 @@ def plan_fresh(cfg: dict, items: list[dict], now: dt.datetime) -> tuple[list[dic
     fresh = by_streamer([i for i in items if i["status"] == "ready" and not i["scheduled_for"] and not i.get("live")])
     reserve = [i for i in items if i["status"] == "scheduled" and i.get("scheduled_for") and not i.get("live")
                and dt.datetime.fromisoformat(i["scheduled_for"]) > soon]
-    reserve = [i for i in reserve if not delivery.has_success(i)]
+    reserve = [i for i in reserve if not delivery.has_success(i) and not i.get("youtube_release")]
     reserve.sort(key=lambda i: ((i.get("judge") or {}).get("overall", 0), float(i.get("score") or 0)), reverse=True)
 
     placed, changes = [], []
@@ -313,7 +313,7 @@ def settle(cfg: dict, items: list[dict], really: bool) -> None:
         if i.get("scheduled_for") and i["status"] in ("ready", "scheduled"):
             by_slot.setdefault(i["scheduled_for"], []).append(i)
     for slot, group in sorted(by_slot.items()):
-        if len(group) < 2 or any(delivery.has_success(i) for i in group):
+        if len(group) < 2 or any(delivery.has_success(i) or i.get("youtube_release") for i in group):
             continue
         when = dt.datetime.fromisoformat(slot).strftime("%a %d %b %H:%M")
         group.sort(key=lambda i: str(i.get("created", "")))
@@ -356,7 +356,7 @@ def apply_changes(cfg: dict, items: list[dict], changes: list[tuple], really: bo
     really = really and not os.environ.get("CLIP_DRY_RUN")
     api = client() if really and changes else None
     for what, item, when in changes:
-        if delivery.has_success(item):
+        if delivery.has_success(item) or item.get("youtube_release"):
             continue
         job = (item.get("response") or {}).get("job_id")
         was = dt.datetime.fromisoformat(item["scheduled_for"]).strftime("%a %d %b %H:%M")
@@ -562,6 +562,8 @@ def upload_args(cfg: dict, item: dict, every_platform: bool = False) -> dict:
 
 def safe_cancel(api, item: dict) -> dict:
     """Refuse to cancel a job after the slot, on a delivery, or on ambiguous acknowledgement."""
+    if item.get("youtube_release"):
+        raise ValueError("separate YouTube release: check YouTube Studio and both receipts before withdrawing")
     job = (item.get("response") or {}).get("job_id")
     if (not job or delivery.has_success(item) or not item.get("scheduled_for")
             or dt.datetime.fromisoformat(item["scheduled_for"]) <= dt.datetime.now(dt.timezone.utc)):
@@ -596,7 +598,7 @@ def send(cfg: dict, items: list[dict], really: bool, verbose: bool = False) -> i
     blocked = 0
     for i in todo:
         try:
-            if delivery.has_success(i) or i.get("request_id"):
+            if delivery.has_success(i) or i.get("request_id") or i.get("youtube_release"):
                 raise ValueError("existing delivery or provider job")
             if really and dt.datetime.fromisoformat(i["scheduled_for"]) <= dt.datetime.now(dt.timezone.utc):
                 raise ValueError("slot already elapsed")
@@ -605,6 +607,7 @@ def send(cfg: dict, items: list[dict], really: bool, verbose: bool = False) -> i
                    and other["status"] in ("scheduled", "posted") for other in items):
                 raise ValueError("another job still holds this slot")
             args = upload_args(cfg, i)
+            release = youtube_release.prepare(cfg, i, args)
         except ValueError as exc:
             print(f"BLOCKED {i['id']}: {exc}")
             blocked += 1
@@ -615,6 +618,11 @@ def send(cfg: dict, items: list[dict], really: bool, verbose: bool = False) -> i
         when = dt.datetime.fromisoformat(i["scheduled_for"]).strftime("%a %d %b %H:%M")
         print(f"{'SEND' if really else 'would send'}  {i['id']}  {when}  -> {', '.join(args['platforms'])}")
         print(f"      {Path(i['video']).name}   [caption style: {i.get('style', 'long')}]")
+        if release:
+            if release["submission"] == "invalid_settings":
+                print("      YouTube held, verify destination and slot")
+            else:
+                print(f"      YouTube private upload for native release at {release['publish_at']}")
         if verbose:
             for plat in args["platforms"]:
                 text = args["youtube_title"] + "\n" + args["youtube_description"] if plat == "youtube" else args[f"{plat}_title"]
@@ -630,7 +638,12 @@ def send(cfg: dict, items: list[dict], really: bool, verbose: bool = False) -> i
         try:
             api = api or client()
             video = args.pop("video_path")
-            res = api.upload_video(video, **args)
+            social = args.copy()
+            if release:
+                social["platforms"] = [p for p in args["platforms"] if p != "youtube"]
+                for key in ("youtube_title", "youtube_description", "tags", "privacyStatus", "selfDeclaredMadeForKids"):
+                    social.pop(key)
+            res = api.upload_video(video, **social)
             if res.get("success") is False or not (res.get("request_id") or res.get("job_id")):
                 raise ValueError("provider did not confirm a job ID")
             i["platforms"] = list(args["platforms"])
@@ -640,6 +653,12 @@ def send(cfg: dict, items: list[dict], really: bool, verbose: bool = False) -> i
         except Exception as e:           # one bad clip must not stop the rest
             i["status"], i["error"] = "failed", str(e)[:300]
             print(f"      FAILED: {i['error']}")
+        else:
+            if release:
+                i["youtube_release"] = release
+                save(items)  # Save both references before the separate private transfer.
+                release["submission"] = youtube_release.stage(api, release, args, video)
+                print(f"      YouTube: {release['submission']}")
         save(items)
     if not really:
         print("\nNothing was sent. Set auto_post: true in config/posting.yaml, or add --yes for this run.")
@@ -662,7 +681,7 @@ def post_now(cfg: dict, items: list[dict], ids: list[str], every_platform: bool 
         if not hit:
             sys.exit(f"error: no clip with id {cid}")
         i = hit[0]
-        if delivery.has_success(i) or (i["status"] == "ready" and i.get("request_id")):
+        if i.get("youtube_release") or delivery.has_success(i) or (i["status"] == "ready" and i.get("request_id")):
             sys.exit(f"error: {cid} has delivery evidence or an existing request")
         if i["status"] not in ("ready", "scheduled"):
             sys.exit(f"error: {cid} is {i['status']}; only ready or scheduled clips can be posted")
@@ -766,7 +785,8 @@ def resend(cfg: dict, items: list[dict], ids: list[str]) -> None:
         i = next((i for i in items if i["id"] == cid), None)
         if not i:
             sys.exit(f"error: no clip with id {cid}")
-        if delivery.has_success(i) or i["status"] != "scheduled" or dt.datetime.fromisoformat(i["scheduled_for"]) <= now:
+        if (i.get("youtube_release") or delivery.has_success(i) or i["status"] != "scheduled"
+                or dt.datetime.fromisoformat(i["scheduled_for"]) <= now):
             print(f"{cid}: left alone (not waiting for a future slot)")
             continue
         if not Path(i["video"]).exists():
@@ -877,12 +897,17 @@ def check(cfg: dict, items: list[dict]) -> int:
         late = (now - dt.datetime.fromisoformat(i["scheduled_for"])).total_seconds() / 60
         if late < GRACE_MINUTES:
             continue
+        before = i.get("checked")
         try:
-            get_job = getattr(api, "get_job_status", None)
-            lookup = get_job if delivery.job_only(i) and callable(get_job) else api.get_status
-            res = lookup(i["request_id"])
-            if isinstance(res, dict) and res.get("profile_username", cfg.get("profile")) != cfg.get("profile"):
-                res = {}
+            if i.get("youtube_release"):
+                state, rows = youtube_release.check(api, i, cfg.get("profile"), late)
+            else:
+                get_job = getattr(api, "get_job_status", None)
+                lookup = get_job if delivery.job_only(i) and callable(get_job) else api.get_status
+                res = lookup(i["request_id"])
+                if isinstance(res, dict) and res.get("profile_username", cfg.get("profile")) != cfg.get("profile"):
+                    res = {}
+                state, rows = delivery.reconcile(i, res, late)
         except Exception as e:                         # a hiccup on their side is not a failed post
             print(f"{i['id']}: could not ask Upload-Post ({str(e)[:120]})")
             waiting += 1
@@ -890,8 +915,6 @@ def check(cfg: dict, items: list[dict]) -> int:
                 i["checked"] = "late"
                 problems += 1
             continue
-        before = i.get("checked")
-        state, rows = delivery.reconcile(i, res, late)
         checked += 1
         if state == "wait":
             waiting += 1
@@ -951,24 +974,61 @@ def _timestamp(value):
     return dt.datetime.min.replace(tzinfo=dt.timezone.utc)
 
 
-def analytics_due(items: list[dict], now: dt.datetime) -> list[dict]:
-    """Prioritize young posts, then rotate through the archive by last attempt."""
+def _analytics_requests(items: list[dict], now: dt.datetime) -> list[tuple[dict, dict]]:
+    """Budget by receipt. A native release has its own attempt and refresh clocks."""
     if any(_timestamp(i.get("stats_blocked_until")) > now for i in items):
         return []
     pending = []
     budget = STATS_BATCH
     for i in items:
-        if i.get("status") != "posted" or not i.get("request_id"):
-            continue
-        attempted = _timestamp(i.get("stats_attempted_at"))
-        if now - attempted < dt.timedelta(minutes=5):
-            budget -= 1
+        if i.get("status") != "posted":
             continue
         young = dt.timedelta(0) <= now - _timestamp(i.get("scheduled_for")) < dt.timedelta(hours=96)
-        if young or now - _timestamp(i.get("stats_checked_at")) >= dt.timedelta(hours=24):
-            pending.append((not young, attempted, i))
+        receipts = [i]
+        native = i.get("youtube_release")
+        if (isinstance(native, dict) and native.get("video_id")
+                and (i.get("results") or {}).get("youtube", {}).get("ok") is True
+                and native.get("request_id") not in (i.get("request_id"), i.get("analytics_request_id"))):
+            receipts.append(native)
+        for receipt in receipts:
+            if not receipt.get("request_id"):
+                continue
+            attempted = _timestamp(receipt.get("stats_attempted_at"))
+            if now - attempted < dt.timedelta(minutes=5):
+                budget -= 1
+                continue
+            if young or now - _timestamp(receipt.get("stats_checked_at")) >= dt.timedelta(hours=24):
+                pending.append((not young, attempted, i, receipt))
     pending.sort(key=lambda entry: entry[:2])
-    return [i for _, _, i in pending[:max(0, budget)]]
+    return [(i, receipt) for _, _, i, receipt in pending[:max(0, budget)]]
+
+
+def analytics_due(items: list[dict], now: dt.datetime) -> list[dict]:
+    """Prioritize young posts, then rotate through the archive by last attempt."""
+    return [i for i, _ in _analytics_requests(items, now)]
+
+
+def _analytics_rows(res, item: dict, receipt: dict, profile: str) -> dict:
+    if receipt is item:
+        rows = _rows(res, item, profile)
+        if "youtube_release" in item:
+            rows.pop("youtube", None)
+        return rows
+    # The primary job ID has no authority over the separately uploaded Short.
+    scope = dict(request_id=receipt["request_id"], platforms=["youtube"], results=item["results"])
+    rows = _rows(res, scope, profile)
+    row = rows.get("youtube")
+    if not row or not isinstance(res, dict):
+        return {}
+    video = receipt.get("video_id")
+    for block in (res, res.get("post", {}), row, row.get("post_metrics", {})):
+        if (not isinstance(block, dict) or block.get("profile_username", profile) != profile
+                or block.get("platform", "youtube") != "youtube"
+                or not delivery.matches_receipt(scope, block) or delivery.is_non_public(block)
+                or block.get("platform_post_id", video) != video or block.get("video_id", video) != video
+                or (block.get("post_url") and youtube_release.video_id(block["post_url"]) != video)):
+            return {}
+    return rows
 
 
 def stats(cfg: dict, items: list[dict]) -> None:
@@ -977,12 +1037,15 @@ def stats(cfg: dict, items: list[dict]) -> None:
     raw_dir.mkdir(parents=True, exist_ok=True)
     now = dt.datetime.now(dt.timezone.utc)
     successes = 0
-    due = analytics_due(items, now)
-    for i in due:
-        i["stats_attempted_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
+    due = _analytics_requests(items, now)
+    for i, receipt in due:
+        if receipt is not i and (not cfg.get("profile") or receipt.get("profile") != cfg["profile"]):
+            continue
+        receipt["stats_attempted_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
         i.pop("stats_blocked_until", None)
         try:
-            res = api.get_post_analytics(i.get("analytics_request_id") or i["request_id"])
+            resolved = i.get("analytics_request_id") if receipt is i else None
+            res = api.get_post_analytics(resolved or receipt["request_id"])
         except Exception as e:
             if getattr(e, "status_code", None) == 429:
                 wait = getattr(e, "retry_after", None)
@@ -993,7 +1056,7 @@ def stats(cfg: dict, items: list[dict]) -> None:
                 break
             print(f"{i['id']}: analytics unavailable ({type(e).__name__})")
             continue
-        rows = _rows(res, i, cfg.get("profile"))
+        rows = _analytics_rows(res, i, receipt, cfg.get("profile"))
         if not rows:
             continue
         before = {p: i.get("insights", {}).get(p, {}).get("latest") for p in rows}
@@ -1016,10 +1079,11 @@ def stats(cfg: dict, items: list[dict]) -> None:
             if keep:
                 i.setdefault("metrics", {})[platform] = keep
         if accepted:
-            path = raw_dir / f"{i['id']}.json"
+            suffix = "" if receipt is i else ".youtube"
+            path = raw_dir / f"{i['id']}{suffix}.json"
             path.write_text(json.dumps(_snapshot(res, accepted), indent=1, default=str))
             successes += 1
-            i["stats_checked_at"] = observed.isoformat(timespec="seconds")
+            receipt["stats_checked_at"] = observed.isoformat(timespec="seconds")
         print(f"{i['id']}  {video_views(i):>8,} video views  {i.get('views', {})}")
     save(items)
     summary = insights.digest(items) + "\n" + commerce.write_ledger(items, ROOT / "data")
