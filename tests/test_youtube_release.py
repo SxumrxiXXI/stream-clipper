@@ -300,3 +300,67 @@ class NativeShorts(TestCase):
         self.assertEqual(combined["youtube_release"]["video_id"], VIDEO)
         self.assertNotIn("candidate_id", combined["youtube_release"])
         self.assertEqual(set(combined["urls"]), {"x", "youtube"})
+
+    def real_receipt(self):
+        """The shape Upload-Post returned on 28 December, with fixture values."""
+        return dict(status="completed", completed=1, total=1, request_id=self.ref, external_id=self.ref, results=[
+            dict(profile_username=PROFILE, platform="youtube", success=True, platform_post_id=VIDEO,
+                 post_url=f"Scheduled on YouTube for 2040-01-02T01:00:00Z (private until then): {URL}",
+                 error_message=None, request_id=self.ref, external_id=self.ref, job_id="provider-job")])
+
+    def test_real_receipt_for_a_released_short_is_confirmed(self):
+        item = self.send()
+        self.api.get_status.side_effect = [self.social(), self.real_receipt(), self.real_receipt()]
+        with patch.object(yt, "visible", side_effect=[False, True]):
+            self.assertEqual(yt.check(self.api, item, PROFILE, 10)[0], "wait")
+            self.assertNotIn("youtube", item["urls"])
+            self.assertEqual(yt.check(self.api, item, PROFILE, 9000)[0], "ok")
+        self.assertEqual(item["urls"]["youtube"], URL)
+        self.assertEqual(item["youtube_release"]["video_id"], VIDEO)
+
+    def test_real_analytics_reply_is_counted(self):
+        item = self.send()
+        item.update(results={"youtube": dict(ok=True, url=URL, state="posted")})
+        item["youtube_release"]["video_id"] = VIDEO
+        note = self.real_receipt()["results"][0]["post_url"]
+        row = dict(success=True, platform_post_id=VIDEO, post_url=note, post_metrics=dict(views=44))
+        res = dict(success=True, post=dict(request_id=self.ref, profile_username=PROFILE), platforms={"youtube": row})
+        rows = post._analytics_rows(res, item, item["youtube_release"], PROFILE)
+        self.assertEqual(rows["youtube"]["post_metrics"]["views"], 44)
+        row["post_url"] = note.replace(VIDEO, "otherVideo1")
+        self.assertEqual(post._analytics_rows(res, item, item["youtube_release"], PROFILE), {})
+
+    def test_scheduled_sentence_must_match_exactly(self):
+        note = self.real_receipt()["results"][0]["post_url"]
+        self.assertEqual(yt.video_id(note), VIDEO)
+        for bad in ("Sent to inbox: " + URL, note.replace("www.youtube.com", "example.org"), note + " extra", None):
+            self.assertEqual(yt.video_id(bad), "")
+
+    def test_job_id_is_ignored_only_beside_our_own_reference(self):
+        original = self.send()
+        for ref in ("wrong", None):
+            item = deepcopy(original)
+            reply = self.real_receipt()
+            reply["results"][0]["request_id"] = ref
+            self.api.get_status.side_effect = [self.social(), reply]
+            with patch.object(yt, "visible") as visible:
+                self.assertEqual(yt.check(self.api, item, PROFILE, 21)[0], "wait")
+                visible.assert_not_called()
+
+    def test_upload_the_provider_never_had_is_reported_then_settled(self):
+        self.api.session.post.side_effect = TimeoutError("request detail")
+        item = self.send()
+        self.assertEqual(item["youtube_release"]["submission_error"], "TimeoutError")
+        missing = RuntimeError("API request failed: No upload request found with this ID")
+        self.api.get_status.side_effect = [self.social(), missing, TimeoutError, missing]
+        self.assertEqual(yt.check(self.api, item, PROFILE, 100)[0], "late")
+        self.assertEqual(item["results"]["youtube"]["error"], yt.UNKNOWN)
+        self.assertEqual(yt.check(self.api, item, PROFILE, 2000)[0], "late")
+        self.assertEqual(yt.check(self.api, item, PROFILE, 2001)[0], "partial")
+        self.assertEqual(set(item["urls"]), {"tiktok", "facebook", "x"})
+        self.assertFalse(post.delivery.needs_check(item))
+        self.api.session.post.assert_called_once()
+
+    def test_rejected_upload_keeps_its_reason(self):
+        self.api.session.post.return_value = response(dict(success=False, message="Daily limit"), 429)
+        self.assertEqual(self.send()["youtube_release"]["submission_error"], "HTTP 429: Daily limit")

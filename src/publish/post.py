@@ -658,7 +658,8 @@ def send(cfg: dict, items: list[dict], really: bool, verbose: bool = False) -> i
                 i["youtube_release"] = release
                 save(items)  # Save both references before the separate private transfer.
                 release["submission"] = youtube_release.stage(api, release, args, video)
-                print(f"      YouTube: {release['submission']}")
+                why = release.get("submission_error")
+                print(f"      YouTube: {release['submission']}" + (f" ({why})" if why else ""))
         save(items)
     if not really:
         print("\nNothing was sent. Set auto_post: true in config/posting.yaml, or add --yes for this run.")

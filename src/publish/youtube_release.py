@@ -16,6 +16,9 @@ else:
 
 API = "https://api.upload-post.com/api"
 VIDEO = re.compile(r"[a-zA-Z0-9_-]{11}")
+# The provider keeps this sentence in post_url, even after the Short is public.
+SCHEDULED_URL = re.compile(r"Scheduled on YouTube for [0-9TZ:.+-]+ \(private until then\): (https://\S+)")
+UNKNOWN = "Upload-Post has no record of this upload"
 
 
 def prepare(cfg: dict, item: dict, args: dict) -> dict | None:
@@ -92,7 +95,11 @@ def stage(api, release: dict, args: dict, video: str) -> str:
             response = api.session.post(f"{API}/upload", data=fields,
                                         files={"video": (ref + ".mp4", stream, "video/mp4")},
                                         headers={"Idempotency-Key": ref}, timeout=(10, 65), allow_redirects=False)
+        release["submission_error"] = f"HTTP {response.status_code}"
         reply = response.json()
+        reason = reply.get("message") or reply.get("error")
+        if isinstance(reason, str):
+            release["submission_error"] += f": {reason[:160]}"
         result = reply.get("results", {})
         rows = result.values() if isinstance(result, dict) else result
         if (response.status_code in (200, 201, 202) and reply.get("success") is True
@@ -100,14 +107,19 @@ def stage(api, release: dict, args: dict, video: str) -> str:
                 and reply.get("status") not in ("failed", "retryable", "skipped")
                 and all(r.get("success") is not False and not r.get("skipped")
                         and r.get("status") not in ("failed", "retryable", "skipped") for r in rows)):
+            release.pop("submission_error")
             return "submitted"
-    except Exception:
-        pass  # A lost reply can still mean a successful upload. Poll the original reference.
+    except Exception as e:
+        # Keep the class only. A connection error's text can hold request details.
+        seen = release.get("submission_error")
+        release["submission_error"] = f"{seen}, {type(e).__name__}" if seen else type(e).__name__
+        # A lost reply can still mean a successful upload. Poll the original reference.
     return "unconfirmed"
 
 
 def video_id(url: str) -> str:
-    parts = urlsplit(delivery.public_url(url))
+    note = SCHEDULED_URL.fullmatch(url) if isinstance(url, str) else None
+    parts = urlsplit(delivery.public_url(note[1] if note else url))
     path = parts.path.strip("/").split("/")
     value = ""
     if parts.hostname == "youtu.be" and len(path) == 1:
@@ -149,6 +161,35 @@ def _read(api, item, profile):
     return {}
 
 
+def _read_youtube(api, job, profile) -> tuple[dict, bool]:
+    """Return the receipt, and whether the provider says it never had the upload.
+
+    Every row carries the provider's own job_id, which we never store. Our
+    request_id is the identity here, so drop job_id only where that one matches.
+    """
+    ref = job["request_id"]
+    try:
+        res = api.get_status(ref)
+    except Exception as e:
+        return {}, "no upload request found" in str(e).lower()
+
+    def own(part):
+        if isinstance(part, dict) and part.get("request_id") == ref:
+            return {k: v for k, v in part.items() if k != "job_id"}
+        return part
+
+    res = own(res)
+    if (not isinstance(res, dict) or res.get("profile_username", profile) != profile
+            or not delivery.matches_receipt(job, res)):
+        return {}, False
+    rows = res.get("results")
+    if isinstance(rows, list):
+        res = {**res, "results": [own(r) for r in rows]}
+    elif isinstance(rows, dict):
+        res = {**res, "results": {p: own(r) for p, r in rows.items()}}
+    return res, False
+
+
 def _youtube(api, release, slot, previous, late):
     """Check the YouTube receipt in isolation. Never resubmit a quota retry."""
     if previous.get("ok"):
@@ -157,7 +198,12 @@ def _youtube(api, release, slot, previous, late):
         return "failed", dict(ok=False, state="failed", url="", error=release["submission"])
     job = dict(request_id=release["request_id"], scheduled_for=slot, platforms=["youtube"],
                results={"youtube": previous} if previous else {})
-    reply = _read(api, job, release["profile"])
+    reply, unknown = _read_youtube(api, job, release["profile"])
+    if unknown and not release.get("candidate_id") and previous.get("state", "pending") == "pending":
+        # Allow a day for a slow receipt, then stop asking. Nothing is sent again.
+        done = late > 24 * 60
+        return ("failed" if done else "wait"), dict(ok=False, state="failed" if done else "pending",
+                                                    url="", error=UNKNOWN)
     if reply.get("external_id", release["request_id"]) != release["request_id"]:
         reply = {}
     result = reply.get("results")
