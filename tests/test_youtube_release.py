@@ -390,9 +390,13 @@ class NativeShorts(TestCase):
         release = yt.prepare(self.cfg, self.item, post.upload_args(self.cfg, self.item))
         args = dict(youtube_title="t", youtube_description="d", tags=[])
         found = self.real_receipt()
+        limited = OSError()
+        limited.response = Mock(status_code=429)
+        vague = RuntimeError("No upload request found in cache, upstream lookup timed out")
         for sent, answers in [
                 (TimeoutError(), [found]), (TimeoutError(), [self.MISSING, found]),
                 (TimeoutError(), [self.MISSING, TimeoutError()]), (TimeoutError(), [TimeoutError()]),
+                (limited, []), (TimeoutError(), [vague]), (response(dict(success=True, request_id=self.ref), 500), []),
                 (response({}, 429), []), (response({}, 400), []), (response({}, 200), []),
                 (response(dict(success=True, request_id="other"), 202), [])]:
             self.api.session.post.reset_mock()

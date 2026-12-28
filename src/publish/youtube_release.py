@@ -19,6 +19,7 @@ VIDEO = re.compile(r"[a-zA-Z0-9_-]{11}")
 # The provider keeps this sentence in post_url, even after the Short is public.
 SCHEDULED_URL = re.compile(r"Scheduled on YouTube for [0-9TZ:.+-]+ \(private until then\): (https://\S+)")
 UNKNOWN = "Upload-Post has no record of this upload"
+NO_RECORD = "No upload request found with this ID"  # Its exact answer.
 RETRY_WAIT = 30  # Seconds before each of the two receipt checks that allow a retry.
 
 
@@ -124,6 +125,8 @@ def _upload(api, release: dict, fields: dict, video: str) -> tuple[str, int | No
         status = response.status_code
         release["submission_error"] = f"HTTP {status}"
         reply = response.json()
+        if reply.get("success") is True:
+            status = 200  # Any claim of success rules out a second upload.
         reason = reply.get("message") or reply.get("error")
         if isinstance(reason, str):
             release["submission_error"] += f": {reason[:160]}"
@@ -143,6 +146,7 @@ def _upload(api, release: dict, fields: dict, video: str) -> tuple[str, int | No
             release.pop("submission_error")
             return "submitted", status
     except Exception as e:
+        status = status or getattr(getattr(e, "response", None), "status_code", None)
         # Keep the class only. A connection error's text can hold request details.
         seen = release.get("submission_error")
         release["submission_error"] = f"{seen}, {type(e).__name__}" if seen else type(e).__name__
@@ -204,7 +208,7 @@ def _read_youtube(api, job, profile) -> tuple[dict, bool]:
     try:
         res = api.get_status(ref)
     except Exception as e:
-        return {}, "no upload request found" in str(e).lower()
+        return {}, str(e).strip().rstrip(".").endswith(NO_RECORD)
 
     def own(part):
         if isinstance(part, dict) and part.get("request_id") == ref:
