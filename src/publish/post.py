@@ -659,6 +659,8 @@ def send(cfg: dict, items: list[dict], really: bool, verbose: bool = False) -> i
                 save(items)  # Save both references before the separate private transfer.
                 release["submission"] = youtube_release.stage(api, release, args, video)
                 why = release.get("submission_error")
+                if release.get("first_error"):
+                    print(f"      YouTube: sent again, the first upload never arrived ({release['first_error']})")
                 print(f"      YouTube: {release['submission']}" + (f" ({why})" if why else ""))
         save(items)
     if not really:

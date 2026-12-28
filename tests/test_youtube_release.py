@@ -54,7 +54,7 @@ class NativeShorts(TestCase):
                 social_accounts={"youtube": self.account})))
         self.api.session.post.return_value = response(dict(success=True, request_id=self.ref), 202)
         for ctx in (patch.dict(os.environ, CLIP_DRY_RUN=""), patch.object(post, "ROOT", root),
-                    patch.object(post, "QUEUE", root / "queue.json"), patch.object(post, "client", return_value=self.api),
+                    patch.object(yt, "RETRY_WAIT", 0), patch.object(post, "QUEUE", root / "queue.json"), patch.object(post, "client", return_value=self.api),
                     patch("socket.socket.connect", side_effect=AssertionError("network disabled"))):
             ctx.start()
             self.addCleanup(ctx.stop)
@@ -360,6 +360,46 @@ class NativeShorts(TestCase):
         self.assertEqual(set(item["urls"]), {"tiktok", "facebook", "x"})
         self.assertFalse(post.delivery.needs_check(item))
         self.api.session.post.assert_called_once()
+
+    MISSING = RuntimeError("API request failed: No upload request found with this ID")
+
+    def test_one_retry_with_the_same_key_when_the_provider_never_had_it(self):
+        accepted = self.api.session.post.return_value
+        for first in (TimeoutError(), response({}, 502)):
+            self.api.session.post.reset_mock()
+            self.api.session.post.side_effect = [first, accepted]
+            self.api.get_status.side_effect = [self.MISSING, self.MISSING]
+            self.item.pop("request_id", None)
+            self.item.pop("youtube_release", None)
+            self.item["status"] = "ready"
+            item = self.send()
+            self.assertEqual(item["youtube_release"]["submission"], "submitted")
+            self.assertTrue(item["youtube_release"]["first_error"])
+            self.assertNotIn("submission_error", item["youtube_release"])
+            one, two = self.api.session.post.call_args_list
+            self.assertEqual(one.kwargs["headers"], two.kwargs["headers"])
+            self.assertEqual(one.kwargs["data"], two.kwargs["data"])
+
+    def test_retry_happens_once_only(self):
+        self.api.session.post.side_effect = TimeoutError
+        self.api.get_status.side_effect = self.MISSING
+        self.assertEqual(self.send()["youtube_release"]["submission"], "unconfirmed")
+        self.assertEqual(self.api.session.post.call_count, 2)
+
+    def test_no_retry_without_two_clear_denials_or_after_any_other_answer(self):
+        release = yt.prepare(self.cfg, self.item, post.upload_args(self.cfg, self.item))
+        args = dict(youtube_title="t", youtube_description="d", tags=[])
+        found = self.real_receipt()
+        for sent, answers in [
+                (TimeoutError(), [found]), (TimeoutError(), [self.MISSING, found]),
+                (TimeoutError(), [self.MISSING, TimeoutError()]), (TimeoutError(), [TimeoutError()]),
+                (response({}, 429), []), (response({}, 400), []), (response({}, 200), []),
+                (response(dict(success=True, request_id="other"), 202), [])]:
+            self.api.session.post.reset_mock()
+            self.api.session.post.side_effect = [sent]
+            self.api.get_status.side_effect = answers
+            self.assertEqual(yt.stage(self.api, dict(release), args, self.item["video"]), "unconfirmed")
+            self.api.session.post.assert_called_once()
 
     def test_rejected_upload_keeps_its_reason(self):
         self.api.session.post.return_value = response(dict(success=False, message="Daily limit"), 429)

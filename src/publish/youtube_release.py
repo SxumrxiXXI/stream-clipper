@@ -19,6 +19,7 @@ VIDEO = re.compile(r"[a-zA-Z0-9_-]{11}")
 # The provider keeps this sentence in post_url, even after the Short is public.
 SCHEDULED_URL = re.compile(r"Scheduled on YouTube for [0-9TZ:.+-]+ \(private until then\): (https://\S+)")
 UNKNOWN = "Upload-Post has no record of this upload"
+RETRY_WAIT = 30  # Seconds before each of the two receipt checks that allow a retry.
 
 
 def prepare(cfg: dict, item: dict, args: dict) -> dict | None:
@@ -72,6 +73,8 @@ def _verify(api, release: dict) -> str:
 def stage(api, release: dict, args: dict, video: str) -> str:
     """One authenticated upload, with a stable per-profile, per-day idempotency key.
 
+    One retry with the same key, only if the provider says it never had the first.
+
     The SDK does not forward client request IDs. Use its authenticated session
     on the same official endpoint, without changing the session's headers.
     """
@@ -90,12 +93,36 @@ def stage(api, release: dict, args: dict, video: str) -> str:
               "tags[]": args["tags"], "selfDeclaredMadeForKids": "false", "privacyStatus": "private",
               "youtube_publish_at": release["publish_at"], "request_id": ref, "external_id": ref,
               "async_upload": "true"}
+    state, status = _upload(api, release, fields, video)
+    # Any answered request may have been accepted, so only a lost connection or
+    # a gateway error qualifies. Never retry a refusal or a rate limit.
+    if state == "submitted" or status not in (None, 500, 502, 503, 504) or not _never_received(api, release):
+        return state
+    if dt.datetime.fromisoformat(release["publish_at"]) <= dt.datetime.now(dt.timezone.utc):
+        return state
+    release["first_error"] = release.pop("submission_error")
+    return _upload(api, release, fields, video)[0]
+
+
+def _never_received(api, release: dict) -> bool:
+    """Two spaced answers must both say there is no such upload. Silence is not a no."""
+    for _ in range(2):
+        time.sleep(RETRY_WAIT)
+        if not _read_youtube(api, release, release["profile"])[1]:
+            return False
+    return True
+
+
+def _upload(api, release: dict, fields: dict, video: str) -> tuple[str, int | None]:
+    """Send the file once. Return the outcome and the HTTP status, if any arrived."""
+    ref, status = release["request_id"], None
     try:
         with Path(video).open("rb") as stream:
             response = api.session.post(f"{API}/upload", data=fields,
                                         files={"video": (ref + ".mp4", stream, "video/mp4")},
                                         headers={"Idempotency-Key": ref}, timeout=(10, 65), allow_redirects=False)
-        release["submission_error"] = f"HTTP {response.status_code}"
+        status = response.status_code
+        release["submission_error"] = f"HTTP {status}"
         reply = response.json()
         reason = reply.get("message") or reply.get("error")
         if isinstance(reason, str):
@@ -114,13 +141,13 @@ def stage(api, release: dict, args: dict, video: str) -> str:
                 and all(r.get("success") is not False and not r.get("skipped")
                         and r.get("status") not in ("failed", "retryable", "skipped") for r in rows)):
             release.pop("submission_error")
-            return "submitted"
+            return "submitted", status
     except Exception as e:
         # Keep the class only. A connection error's text can hold request details.
         seen = release.get("submission_error")
         release["submission_error"] = f"{seen}, {type(e).__name__}" if seen else type(e).__name__
         # A lost reply can still mean a successful upload. Poll the original reference.
-    return "unconfirmed"
+    return "unconfirmed", status
 
 
 def video_id(url: str) -> str:
