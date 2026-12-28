@@ -363,4 +363,18 @@ class NativeShorts(TestCase):
 
     def test_rejected_upload_keeps_its_reason(self):
         self.api.session.post.return_value = response(dict(success=False, message="Daily limit"), 429)
-        self.assertEqual(self.send()["youtube_release"]["submission_error"], "HTTP 429: Daily limit")
+        item = self.send()
+        self.assertEqual(item["youtube_release"]["submission_error"],
+                         "HTTP 429: Daily limit, reply did not match our reference")
+        release = item["youtube_release"]
+        for reply, reason in [
+                (dict(success=True, request_id=self.ref, results={"youtube": dict(success=False, error_message="Quota")}),
+                 "HTTP 200, YouTube: Quota"),
+                (dict(success=True, request_id="other", message="Upload accepted"),
+                 "HTTP 200: Upload accepted, reply did not match our reference")]:
+            self.api.session.post.return_value = response(reply)
+            args = dict(youtube_title="t", youtube_description="d", tags=[])
+            with patch.object(yt.dt, "datetime", wraps=dt.datetime) as clock:
+                clock.now.return_value = dt.datetime(2039, 1, 1, tzinfo=dt.timezone.utc)
+                self.assertEqual(yt.stage(self.api, release, args, item["video"]), "unconfirmed")
+            self.assertEqual(release["submission_error"], reason)

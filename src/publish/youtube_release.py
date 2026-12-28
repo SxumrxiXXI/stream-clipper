@@ -101,7 +101,13 @@ def stage(api, release: dict, args: dict, video: str) -> str:
         if isinstance(reason, str):
             release["submission_error"] += f": {reason[:160]}"
         result = reply.get("results", {})
-        rows = result.values() if isinstance(result, dict) else result
+        rows = list(result.values() if isinstance(result, dict) else result)
+        for r in rows:
+            detail = r.get("error_message") or r.get("error") or r.get("skip_reason")
+            if isinstance(detail, str):
+                release["submission_error"] += f", YouTube: {detail[:160]}"
+        if reply.get("request_id") != ref:
+            release["submission_error"] += ", reply did not match our reference"
         if (response.status_code in (200, 201, 202) and reply.get("success") is True
                 and reply.get("request_id") == ref and not reply.get("skipped")
                 and reply.get("status") not in ("failed", "retryable", "skipped")
